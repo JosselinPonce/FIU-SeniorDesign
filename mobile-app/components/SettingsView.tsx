@@ -11,7 +11,7 @@ import { displayBmi, maskedContactPhone } from '../lib/ui/profileSummary';
 import { RealContactDemoConfirmation } from './RealContactDemoConfirmation';
 import { contactPhone } from '../lib/analysis/safetyController';
 import { ScreenHeader, ScreenHeading } from './ScreenHeader';
-import { LocalizedAlert as Alert, LocalizedPressable as Pressable, LocalizedText as Text, LocalizedTextInput as TextInput } from '../lib/i18n/native';
+import { LocalizedAlert as Alert, LocalizedPressable as Pressable, LocalizedText as Text } from '../lib/i18n/native';
 import { simulationCompletion } from '../lib/assistant/safetyConversation';
 import { settingsSwitchColors } from '../lib/ui/settingsSwitch';
 import { REHEARSAL_SAFETY_REVISION } from '../lib/voice/phoneHandoff';
@@ -113,8 +113,20 @@ export function SettingsView(props: {
   useEffect(() => {
     if ((STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE) || (page !== 'data' && page !== 'cloud_sync')) return;
     let current = true;
-    void telemetryMode(d.driver?.id).then(mode => { if (current) setCloudMode(mode); });
-    return () => { current = false; };
+    let revision = 0;
+    let unsubscribe: (() => void) | undefined;
+    const refresh = () => {
+      const request = ++revision;
+      void telemetryMode(d.driver?.id).then(mode => {
+        if (current && request === revision) setCloudMode(mode);
+      });
+    };
+    if (SECURE_TELEMETRY_RELEASE) {
+      void import('../lib/assistant/phoneCloudAuth').then(({ sensiCloudAuth }) => {
+        if (current) unsubscribe = sensiCloudAuth.subscribe(refresh);
+      });
+    } else refresh();
+    return () => { current = false; unsubscribe?.(); };
   }, [page, d.driver?.id]);
   const cloudNotice = cloudMode === 'standalone' ? 'Cloud synchronization is unavailable in this demonstration.'
     : 'Cloud synchronization is paused. Waiting items remain on this phone.';
@@ -181,15 +193,13 @@ export function SettingsView(props: {
       setStartingScenario(false);
     }
   }
-  const [telemetryEmail, setTelemetryEmail] = useState('');
-  const [telemetryPassword, setTelemetryPassword] = useState('');
   async function authorizeTelemetry() {
     const profileId = d.driver?.id;
     if (!profileId) return;
     setSyncing(true);
     try {
       const secure = await import('../lib/db/secureTelemetry');
-      if (await secure.approveSecureTelemetry(profileId, telemetryEmail, telemetryPassword)) {
+      if (await secure.approveSecureTelemetry(profileId)) {
         setCloudMode('available');
         setSyncMsg('');
       } else {
@@ -198,7 +208,6 @@ export function SettingsView(props: {
     } catch {
       setSyncMsg('Could not verify dashboard access for this driver.');
     } finally {
-      setTelemetryPassword('');
       setSyncing(false);
     }
   }
@@ -438,11 +447,8 @@ export function SettingsView(props: {
         {SECURE_TELEMETRY_RELEASE ? <>
           <Text style={st.note} localize={false}>{d.driver?.display_name}</Text>
           <Text style={st.note}>Verify this driver’s local history before enabling dashboard uploads. Cloud deletions stay paused.</Text>
-          <TextInput accessibilityLabel="Dashboard email" autoCapitalize="none" autoCorrect={false} keyboardType="email-address"
-            value={telemetryEmail} onChangeText={setTelemetryEmail} editable={!syncing} style={st.note} />
-          <TextInput accessibilityLabel="Dashboard password" secureTextEntry value={telemetryPassword}
-            onChangeText={setTelemetryPassword} editable={!syncing} style={st.note} />
-          <Btn title="Verify ownership and enable uploads" disabled={syncing || !telemetryEmail.trim() || !telemetryPassword || d.hasActiveSession}
+          <Text style={st.note}>Use your Ask Sensi sign-in to verify ownership. Dashboard uploads require separate approval.</Text>
+          <Btn title="Verify ownership and enable uploads" disabled={syncing || !d.driver?.id || d.hasActiveSession}
             onPress={() => void authorizeTelemetry()} />
           {syncMsg ? <Text style={st.note}>{syncMsg}</Text> : null}
         </> : cloudMode === 'held' ? <Btn title="Resume cloud synchronization" onPress={() => Alert.alert(

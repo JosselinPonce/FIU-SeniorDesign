@@ -12,6 +12,9 @@ import * as sessions from './views/sessions.js'
 import * as sessionDetail from './views/session-detail.js'
 import * as drivers from './views/drivers.js'
 import * as dev from './views/dev.js'
+import { authorizeDashboard, secureDashboard } from './staging-auth.js'
+
+const signOut = await authorizeDashboard()
 
 document.querySelector('#app').innerHTML = `
   <a class="skip-link" href="#main">Skip to content</a>
@@ -25,7 +28,7 @@ document.querySelector('#app').innerHTML = `
         <a href="#/live" data-nav="live">Live<span class="nav-count js-live-count" hidden></span></a>
         <a href="#/sessions" data-nav="sessions">Drives</a>
         <a href="#/drivers" data-nav="drivers">Drivers</a>
-        <a href="#/dev" data-nav="dev">Developer feed</a>
+        ${secureDashboard ? '<button type="button" class="js-sign-out">Sign out</button>' : '<a href="#/dev" data-nav="dev">Developer feed</a>'}
       </nav>
       <div class="conn js-conn" role="status" aria-live="polite">
         <span class="conn-dot" aria-hidden="true"></span>
@@ -40,6 +43,7 @@ document.querySelector('#app').innerHTML = `
     <p><strong>Prototype — not for medical use.</strong> Readings come from a finger sensor on a steering wheel and can be affected by movement and grip.</p>
   </footer>`
 
+document.querySelector('.js-sign-out')?.addEventListener('click', () => void signOut?.())
 const main = document.querySelector('#main')
 const connEl = document.querySelector('.js-conn')
 const connLabel = document.querySelector('.js-conn-label')
@@ -85,7 +89,7 @@ function route() {
   if (section === 'live') params = { id: id || null }
   else if (section === 'sessions') view = id ? sessionDetail : sessions
   else if (section === 'drivers') view = drivers
-  else if (section === 'dev') view = dev
+  else if (section === 'dev' && !secureDashboard) view = dev
   else {
     location.replace('#/live')
     return
@@ -109,7 +113,7 @@ function route() {
 
 // Schema first (decides the fallbacks), then Realtime and the live store.
 const { v3 } = await checkSchema()
-startRealtime({ v3 })
+startRealtime({ v3, secure: secureDashboard })
 initLiveStore()
 window.addEventListener('hashchange', route)
 route()

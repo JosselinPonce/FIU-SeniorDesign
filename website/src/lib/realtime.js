@@ -38,27 +38,29 @@ function emit(kind, payload) {
 
 /** Starts the shared channel once. session_archives and drive_alerts only
  *  exist after v3; subscribing to a missing table would fail the channel. */
-export function startRealtime({ v3 }) {
+export function startRealtime({ v3, secure = false }) {
   if (channel) return
   channel = supabase
     .channel('wheel-live')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'drive_sessions' }, (p) =>
-      emit('session', p)
-    )
+
     .on(
       'postgres_changes',
       { event: 'INSERT', schema: 'public', table: 'telemetry_events' },
       (p) => emit('telemetry', p.new)
     )
+  for (const event of secure ? ['INSERT', 'UPDATE'] : ['*']) {
+    channel.on('postgres_changes', { event, schema: 'public', table: 'drive_sessions' }, p => emit('session', p))
+  }
   if (v3) {
     channel.on(
       'postgres_changes',
       { event: 'INSERT', schema: 'public', table: 'session_archives' },
       (p) => emit('archive', p.new)
     )
-    channel.on('postgres_changes', { event: '*', schema: 'public', table: 'drive_alerts' }, (p) =>
-      emit('alert', p.eventType === 'DELETE' ? { ...p.old, _deleted: true } : p.new)
-    )
+    for (const event of secure ? ['INSERT', 'UPDATE'] : ['*']) {
+      channel.on('postgres_changes', { event, schema: 'public', table: 'drive_alerts' }, p =>
+        emit('alert', p.eventType === 'DELETE' ? { ...p.old, _deleted: true } : p.new))
+    }
   }
   // supabase-js rejoins the channel on its own after a drop; we only reflect it.
   channel.subscribe((status) => {

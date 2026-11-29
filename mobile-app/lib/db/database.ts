@@ -10,7 +10,7 @@
  * push rows to Supabase -- this module deliberately does no networking.
  */
 import * as SQLite from 'expo-sqlite';
-import { STANDALONE_DEMO, TELEMETRY_HOLD_KEY } from '../buildProfile';
+import { STANDALONE_DEMO, SECURE_TELEMETRY_RELEASE, TELEMETRY_HOLD_KEY } from '../buildProfile';
 
 export const DB_NAME = 'smart_wheel.db';
 
@@ -83,7 +83,7 @@ async function openAndMigrate(): Promise<SQLite.SQLiteDatabase> {
   `);
 
   await migrate(db);
-  if (STANDALONE_DEMO) {
+  if (STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE) {
     await db.runAsync("INSERT INTO app_settings (key,value) VALUES (?, 'true') ON CONFLICT(key) DO UPDATE SET value='true'",
       [TELEMETRY_HOLD_KEY]);
   }

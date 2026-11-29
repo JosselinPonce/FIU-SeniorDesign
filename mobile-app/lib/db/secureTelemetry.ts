@@ -1,11 +1,15 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { createClient } from '@supabase/supabase-js';
+import { sensiCloudAuth } from '../assistant/phoneCloudAuth';
+import { serializeCloudWrite } from './cloudWrites';
 import { TELEMETRY_HOLD_KEY } from '../buildProfile';
 import { getDatabase } from './database';
 
-const APPROVAL = 'secure_telemetry_v1_approval';
-const url = process.env.EXPO_PUBLIC_TELEMETRY_SUPABASE_URL;
-const key = process.env.EXPO_PUBLIC_TELEMETRY_SUPABASE_PUBLISHABLE_KEY;
+const APPROVAL = 'secure_telemetry_same_project_v1_approval';
+// Match the Ask Sensi endpoint and public key. Telemetry owns no Auth session.
+const url = process.env.EXPO_PUBLIC_SUPABASE_URL;
+const key = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+const configured = !!(url && /^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(url) && key?.startsWith('sb_publishable_'));
 const boundedFetch: typeof fetch = async (input, init) => {
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -16,62 +20,86 @@ const boundedFetch: typeof fetch = async (input, init) => {
   try { return await fetch(input, { ...init, signal: controller.signal }); }
   finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); }
 };
-const client = url && /^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(url) && key?.startsWith('sb_publishable_') ? createClient(url, key, {
-  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-  global: { fetch: boundedFetch },
-}) : null;
-
-let account: string | null = null;
+type Credential = NonNullable<ReturnType<typeof sensiCloudAuth.cachedCredential>>;
 let generation = 0;
-let enabledSession = false;
-client?.auth.onAuthStateChange((event, session) => {
-  const next = session?.user.id ?? null;
-  if (event === 'SIGNED_OUT' || next !== account) { generation++; enabledSession = false; }
-  account = next;
-});
+let blocked = false;
+let verification: { token: string; driver: string; until: number; pending: Promise<boolean> } | undefined;
+
+function sameCredential(credential: Credential) {
+  const current = sensiCloudAuth.cachedCredential();
+  return current?.userId === credential.userId && current.token === credential.token &&
+    current.revision === credential.revision;
+}
+
+function permissionCurrent(permission: { credential: Credential; epoch: number }) {
+  return !blocked && permission.epoch === generation && sameCredential(permission.credential);
+}
+
+async function verifyOwner(token: string, driver: string): Promise<boolean> {
+  if (!configured) return false;
+  if (!verification || verification.token !== token || verification.driver !== driver || verification.until <= Date.now()) {
+    const pending = (async () => {
+      const { data, error } = await operation(token).rpc('verify_secure_telemetry_v1', { driver });
+      return !error && data === true;
+    })().catch(() => false);
+    verification = { token, driver, until: Date.now() + 60_000, pending };
+    void pending.then(ok => { if (!ok && verification?.pending === pending) verification = undefined; });
+  }
+  return verification.pending;
+}
 
 export async function secureApproval(profileId?: string) {
-  const current = account;
+  const credential = sensiCloudAuth.cachedCredential();
+  if (!configured || blocked || !credential) return null;
   const epoch = generation;
-  if (!client || !current || !enabledSession) return null;
-  const { data } = await client.auth.getSession();
-  if (!data.session || !data.session.expires_at || data.session.expires_at <= Date.now() / 1000 || data.session.user.id !== current || epoch !== generation) return null;
+  const current = { credential, epoch };
   const db = await getDatabase();
   const row = await db.getFirstAsync<{ value: string }>("SELECT value FROM app_settings WHERE key = ? AND NOT EXISTS (SELECT 1 FROM app_settings WHERE key = ? AND value = 'true')", [APPROVAL, TELEMETRY_HOLD_KEY]);
   const approval = row?.value.split(':');
-  if (epoch !== generation || approval?.length !== 2 || approval[0] !== current || (profileId && approval[1] !== profileId)) return null;
-  return { account: current, driver: approval[1], token: data.session.access_token, epoch };
+  if (!permissionCurrent(current) || approval?.length !== 2 || approval[0] !== credential.userId || (profileId && approval[1] !== profileId)) return null;
+  if (!await verifyOwner(credential.token, approval[1]) || !permissionCurrent(current)) return null;
+  return { ...current, account: credential.userId, driver: approval[1], token: credential.token };
 }
 
-export async function approveSecureTelemetry(profileId: string, email: string, password: string) {
-  if (!client) return false;
-  enabledSession = false;
-  generation++;
+async function setHold(approval?: string) {
   const db = await getDatabase();
-  await db.runAsync('DELETE FROM app_settings WHERE key = ?', [APPROVAL]);
-  const response = await client.auth.signInWithPassword({ email: email.trim(), password });
-  const session = response.data.session;
-  if (response.error || !session) return false;
-  const { data, error } = await client.rpc('verify_secure_telemetry_v1', { driver: profileId });
-  if (error || data !== true || account !== session.user.id) return false;
-  const epoch = generation;
   await db.withExclusiveTransactionAsync(async tx => {
-    await tx.runAsync('INSERT OR REPLACE INTO app_settings(key,value) VALUES (?,?)', [APPROVAL, session.user.id + ':' + profileId]);
-    await tx.runAsync('DELETE FROM app_settings WHERE key = ?', [TELEMETRY_HOLD_KEY]);
+    if (approval) {
+      await tx.runAsync('INSERT OR REPLACE INTO app_settings(key,value) VALUES (?,?)', [APPROVAL, approval]);
+      await tx.runAsync('DELETE FROM app_settings WHERE key = ?', [TELEMETRY_HOLD_KEY]);
+    } else {
+      await tx.runAsync('DELETE FROM app_settings WHERE key = ?', [APPROVAL]);
+      await tx.runAsync('INSERT OR REPLACE INTO app_settings(key,value) VALUES (?,?)', [TELEMETRY_HOLD_KEY, 'true']);
+    }
   });
-  enabledSession = epoch === generation && account === session.user.id;
-  return enabledSession;
+}
+
+export async function approveSecureTelemetry(profileId: string) {
+  if (!configured) return false;
+  const credential = sensiCloudAuth.cachedCredential();
+  blocked = true;
+  const request = ++generation;
+  verification = undefined;
+  return serializeCloudWrite(async () => {
+    if (request !== generation) return false;
+    await setHold();
+    if (!credential || !sameCredential(credential) || request !== generation ||
+        !await verifyOwner(credential.token, profileId) || !sameCredential(credential) || request !== generation) return false;
+    await setHold(credential.userId + ':' + profileId);
+    if (request !== generation || !sameCredential(credential)) {
+      await setHold();
+      return false;
+    }
+    blocked = false;
+    return true;
+  });
 }
 
 export async function pauseSecureTelemetry() {
-  enabledSession = false;
+  blocked = true;
   generation++;
-  const db = await getDatabase();
-  await db.withExclusiveTransactionAsync(async tx => {
-    await tx.runAsync('DELETE FROM app_settings WHERE key = ?', [APPROVAL]);
-    await tx.runAsync('INSERT OR REPLACE INTO app_settings(key,value) VALUES (?,?)', [TELEMETRY_HOLD_KEY, 'true']);
-  });
-  await client?.auth.signOut({ scope: 'local' });
+  verification = undefined;
+  await serializeCloudWrite(() => setHold());
 }
 
 type Row = Record<string, unknown>;
@@ -93,11 +121,11 @@ export async function writeSecureTelemetry(driver: string, table: string, rows: 
     const revision = await db.getFirstAsync<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', [revisionKey(row)]);
     return { row, revision: revision?.value ?? null };
   }));
-  if (permission.epoch !== generation) return { message: 'Telemetry authorization changed.' };
+  if (!permissionCurrent(permission)) return { message: 'Telemetry authorization changed.' };
   const { data, error } = await operation(permission.token).rpc('write_secure_telemetry_v1', {
     driver, target: table, entries,
   });
-  if (error || permission.epoch !== generation || !Array.isArray(data) || data.length !== rows.length ||
+  if (error || !permissionCurrent(permission) || !Array.isArray(data) || data.length !== rows.length ||
       !data.every(r => typeof r === 'string' && /^[1-9][0-9]*$/.test(r))) {
     return { message: 'Cloud upload paused. Check account access or resolve a conflicting cloud record.' };
   }
@@ -134,13 +162,13 @@ export async function uploadSecureArchive(driver: string, session: string, sha: 
   const path = session + '-' + sha + '.ppga';
   const storage = operation(permission.token).storage.from('session-archives');
   const result = await storage.upload(path, bytes, { contentType: 'application/octet-stream', upsert: false });
-  if (!result.error) return permission.epoch === generation ? null : { message: 'Telemetry authorization changed.' };
+  if (!result.error) return permissionCurrent(permission) ? null : { message: 'Telemetry authorization changed.' };
   // Retries may encounter a blob already accepted before a metadata failure.
   const existing = await storage.download(path);
   if (!existing.data || existing.data.size !== bytes.byteLength) return { message: 'Waveform upload is still pending.' };
   const received = new Uint8Array(await readBlob(existing.data));
   if (received.some((byte, index) => byte !== expected[index])) return { message: 'Cloud waveform conflicts with the local archive.' };
-  return permission.epoch === generation ? null : { message: 'Telemetry authorization changed.' };
+  return permissionCurrent(permission) ? null : { message: 'Telemetry authorization changed.' };
 }
 
 export async function readSecureTelemetry(driver: string, session: string, offset = 0) {
@@ -149,9 +177,9 @@ export async function readSecureTelemetry(driver: string, session: string, offse
   if (!permission) throw Error('Telemetry authorization is unavailable.');
   const api = operation(permission.token);
   const parent = await api.from('drive_sessions').select('id').eq('id', session).eq('profile_id', driver).maybeSingle();
-  if (!parent.data || parent.error || permission.epoch !== generation) throw Error('Drive is unavailable.');
+  if (!parent.data || parent.error || !permissionCurrent(permission)) throw Error('Drive is unavailable.');
   const result = await api.from('telemetry_events').select('*').eq('session_id', session).order('sequence_number').order('id').range(offset, offset + 999);
-  if (result.error || permission.epoch !== generation) throw Error('Cloud readings are unavailable.');
+  if (result.error || !permissionCurrent(permission)) throw Error('Cloud readings are unavailable.');
   return result.data;
 }
 
@@ -160,12 +188,12 @@ export async function readSecureArchive(driver: string, session: string) {
   if (!permission) throw Error('Telemetry authorization is unavailable.');
   const api = operation(permission.token);
   const parent = await api.from('drive_sessions').select('id').eq('id', session).eq('profile_id', driver).maybeSingle();
-  if (!parent.data || parent.error || permission.epoch !== generation) throw Error('Drive is unavailable.');
+  if (!parent.data || parent.error || !permissionCurrent(permission)) throw Error('Drive is unavailable.');
   const { data, error } = await api.from('session_archives').select('storage_path,sha256').eq('session_id', session).maybeSingle();
-  if (error || !data || permission.epoch !== generation) throw Error('Waveform is unavailable.');
+  if (error || !data || !permissionCurrent(permission)) throw Error('Waveform is unavailable.');
   const archive = await api.storage.from('session-archives').download(data.storage_path);
-  if (archive.error || !archive.data || permission.epoch !== generation) throw Error('Waveform is unavailable.');
+  if (archive.error || !archive.data || !permissionCurrent(permission)) throw Error('Waveform is unavailable.');
   const bytes = new Uint8Array(await readBlob(archive.data));
-  if (digestArchive(bytes) !== data.sha256 || permission.epoch !== generation) throw Error('Waveform verification failed.');
+  if (digestArchive(bytes) !== data.sha256 || !permissionCurrent(permission)) throw Error('Waveform verification failed.');
   return bytes;
 }

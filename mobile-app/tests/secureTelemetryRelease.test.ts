@@ -23,8 +23,11 @@ const otherAccount = '30000000-0000-4000-8000-000000000004';
 
 test('explicit owner verification gates Release data, expires fail-closed, and leaves legacy transport blocked', async () => {
   const env = process.env;
-  process.env = { ...env, EXPO_PUBLIC_TELEMETRY_SUPABASE_URL: 'https://fixture.supabase.co', EXPO_PUBLIC_TELEMETRY_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_fixture' };
-  const settings = new Map([[setting.TELEMETRY_HOLD_KEY, 'true']]);
+  process.env = { ...env, EXPO_PUBLIC_SUPABASE_URL: 'https://fixture.supabase.co', EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_fixture' };
+  const settings = new Map([
+    [setting.TELEMETRY_HOLD_KEY, 'true'],
+    ['secure_telemetry_v1_approval', account + ':' + driver],
+  ]);
   const db: any = {
     getFirstAsync: async (query: string, args: string[]) => {
       if (query.includes('NOT EXISTS') && settings.has(setting.TELEMETRY_HOLD_KEY)) return null;
@@ -36,18 +39,11 @@ test('explicit owner verification gates Release data, expires fail-closed, and l
     },
     withExclusiveTransactionAsync: (fn: any) => fn(db),
   };
-  const session = { user: { id: account }, expires_at: Date.now() / 1000 + 30, access_token: 'fake' };
-  let listen: any;
+  let credential: { userId: string; token: string; revision: number } | null = null;
   let verify = false;
   let uploads = 0;
   let reject = false;
   const client = {
-    auth: {
-      onAuthStateChange: (fn: any) => { listen = fn; },
-      getSession: async () => ({ data: { session } }),
-      signInWithPassword: async () => { listen('SIGNED_IN', session); return { data: { session } }; },
-      signOut: async () => listen('SIGNED_OUT', null),
-    },
     rpc: async (name: string) => {
       if (name === 'verify_secure_telemetry_v1') return { data: verify };
       uploads++;
@@ -55,18 +51,29 @@ test('explicit owner verification gates Release data, expires fail-closed, and l
       return { data: ['1'] };
     },
   };
-  let secure: any;
-  try {
-    secure = load('lib/db/secureTelemetry.ts', {
-      '@supabase/supabase-js': { createClient: () => client }, '@noble/hashes/sha2.js': {}, './database': { getDatabase: async () => db }, '../buildProfile': setting,
+  const createSecure = () => load('lib/db/secureTelemetry.ts', {
+      '@supabase/supabase-js': { createClient: (url: string, key: string, options: { accessToken(): Promise<string> }) => {
+        assert.equal(url, 'https://fixture.supabase.co');
+        assert.equal(key, 'sb_publishable_fixture');
+        assert.equal(typeof options.accessToken, 'function');
+        return client;
+      } }, '@noble/hashes/sha2.js': {},
+      '../assistant/phoneCloudAuth': { sensiCloudAuth: { cachedCredential: () => credential } }, './cloudWrites': { serializeCloudWrite: (fn: () => unknown) => fn() }, './database': { getDatabase: async () => db }, '../buildProfile': setting,
     });
-  } finally { process.env = env; }
+  let secure: any;
+  try { secure = createSecure(); } finally { process.env = env; }
   const policy = load('lib/db/telemetryPolicy.ts', { '../buildProfile': setting, './secureTelemetry': secure, './database': never });
   assert.equal(await policy.telemetryMode(driver), 'held');
-  assert.equal(await secure.approveSecureTelemetry(driver, 'fixture@example.invalid', 'fixture'), false);
+  assert.equal(await secure.approveSecureTelemetry(driver), false);
   assert.equal(await policy.telemetryMode(driver), 'held');
+  credential = { userId: account, token: 'fake', revision: 1 };
+  settings.delete(setting.TELEMETRY_HOLD_KEY);
   verify = true;
-  assert.equal(await secure.approveSecureTelemetry(driver, 'fixture@example.invalid', 'fixture'), true);
+  assert.equal(await policy.telemetryMode(driver), 'held');
+  verify = false;
+  assert.equal(await secure.approveSecureTelemetry(driver), false);
+  verify = true;
+  assert.equal(await secure.approveSecureTelemetry(driver), true);
   assert.equal(await policy.telemetryMode(driver), 'available');
   assert.equal(await policy.telemetryMode(other), 'held');
   await assert.rejects(policy.guardTelemetryFetch(never)('https://test.invalid/'));
@@ -76,11 +83,22 @@ test('explicit owner verification gates Release data, expires fail-closed, and l
   reject = false;
   assert.equal(await secure.writeSecureTelemetry(driver, 'driver_profiles', [{ id: driver }]), null);
   assert.equal(uploads, 2);
-  session.expires_at = 0;
+  process.env = { ...env, EXPO_PUBLIC_SUPABASE_URL: 'https://fixture.supabase.co', EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_fixture' };
+  let relaunched: any;
+  try { relaunched = createSecure(); } finally { process.env = env; }
+  assert.equal((await relaunched.secureApproval(driver))?.driver, driver);
+  credential = { userId: otherAccount, token: 'different', revision: 2 };
+  assert.equal(await relaunched.secureApproval(driver), null);
+  credential = null;
+  assert.equal(await relaunched.secureApproval(driver), null);
   assert.equal(await policy.telemetryMode(driver), 'held');
   assert.ok(await secure.writeSecureTelemetry(driver, 'driver_profiles', [{ id: driver }]));
   assert.equal(uploads, 2);
+  credential = { userId: account, token: 'refreshed', revision: 3 };
+  assert.ok(await relaunched.secureApproval(driver));
   await secure.pauseSecureTelemetry();
+  assert.equal(credential.userId, account);
+  assert.equal(await relaunched.secureApproval(driver), null);
   assert.equal(settings.get(setting.TELEMETRY_HOLD_KEY), 'true');
 });
 
@@ -132,7 +150,15 @@ test('staged PostgreSQL allows owner streaming, withholds other drivers and pres
       create table auth.users(id uuid primary key);
       create function auth.uid() returns uuid language sql stable as
       $$select nullif(current_setting('request.jwt.claim.sub',true),'')::uuid$$;
+      create function auth.jwt() returns jsonb language sql stable as
+      $$select coalesce(nullif(current_setting('request.jwt.claims',true),''),'{}')::jsonb$$;
       grant usage on schema auth to authenticated;
+      create table incidents(id integer);
+      create table test_readings(id integer);
+      insert into incidents values (1);
+      insert into test_readings values (1);
+      grant all on incidents,test_readings to anon,authenticated;
+      create publication supabase_realtime for table incidents,test_readings;
       insert into auth.users values ('${account}'),('${otherAccount}');
       create table driver_profiles(id uuid primary key, display_name text);
       create table drive_sessions(id uuid primary key, profile_id uuid references driver_profiles, status text);
@@ -160,6 +186,8 @@ test('staged PostgreSQL allows owner streaming, withholds other drivers and pres
       pg.query<{ result: string[] }>('select public.write_secure_telemetry_v1($1::uuid,$2,$3::jsonb) as result', [owner, table, JSON.stringify([{ row, revision }])]);
     await pg.exec('set role anon');
     await assert.rejects(pg.query('select * from telemetry_events'));
+    await assert.rejects(pg.query('select * from incidents'));
+    await assert.rejects(pg.query('select * from test_readings'));
     assert.equal((await pg.query("select * from storage.objects where bucket_id='session-archives'")).rows.length, 0);
     await signIn(account);
     const profile = { id: driver, display_name: 'Synthetic' };
@@ -186,7 +214,20 @@ test('staged PostgreSQL allows owner streaming, withholds other drivers and pres
     assert.equal((await pg.query('select * from storage.objects')).rows.length, 0);
     await assert.rejects(push('telemetry_events', reading, null, other), /Telemetry authorization/);
     await assert.rejects(push('driver_profiles', { id: other, display_name: 'Overwrite' }, null, other), /Conflicting remote revision/);
-    assert.equal((await pg.query<{display_name:string}>('select display_name from driver_profiles')).rows[0].display_name, 'Existing');
+    await pg.exec(`reset role; insert into secure_telemetry_private.viewers values ('${driver}','${otherAccount}');`);
+    assert.equal((await pg.query('select * from incidents')).rows.length, 1);
+    assert.equal((await pg.query('select * from test_readings')).rows.length, 1);
+    assert.equal((await pg.query("select * from pg_publication_tables where pubname='supabase_realtime'")).rows.length, 0);
+    await signIn(otherAccount);
+    assert.equal((await pg.query('select * from telemetry_events')).rows.length, 1);
+    assert.equal((await pg.query("select * from storage.objects where bucket_id='session-archives'")).rows.length, 1);
+    assert.equal((await pg.query<{ allowed: boolean }>("select public.verify_secure_telemetry_v1($1::uuid) as allowed", [driver])).rows[0].allowed, false);
+    await assert.rejects(push('telemetry_events', reading), /Telemetry authorization/);
+    await assert.rejects(pg.query("insert into storage.objects values ('session-archives',$1)", [drive + '-' + 'b'.repeat(64) + '.ppga']));
+    await pg.exec(`set request.jwt.claims='{"is_anonymous":true}'`);
+    assert.equal((await pg.query('select * from telemetry_events')).rows.length, 0);
+    await pg.exec(`set request.jwt.claims='{}'`);
+    assert.equal((await pg.query<{display_name:string}>('select display_name from driver_profiles where id=$1', [other])).rows[0].display_name, 'Existing');
   } finally { await pg.close(); }
 });
 

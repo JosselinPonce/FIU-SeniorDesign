@@ -8,6 +8,11 @@ CREATE TABLE secure_telemetry_private.owners (
   driver uuid PRIMARY KEY,
   account uuid NOT NULL REFERENCES auth.users(id)
 );
+CREATE TABLE secure_telemetry_private.viewers (
+  driver uuid NOT NULL REFERENCES secure_telemetry_private.owners(driver),
+  account uuid NOT NULL REFERENCES auth.users(id),
+  PRIMARY KEY (driver, account)
+);
 CREATE TABLE secure_telemetry_private.receipts (
   target text NOT NULL,
   record_id uuid NOT NULL,
@@ -21,10 +26,21 @@ REVOKE ALL ON ALL TABLES IN SCHEMA secure_telemetry_private FROM PUBLIC, anon, a
 CREATE FUNCTION secure_telemetry_private.owns(driver uuid)
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
   SELECT EXISTS (SELECT 1 FROM secure_telemetry_private.owners o
-    WHERE o.driver = $1 AND o.account = auth.uid());
+    WHERE o.driver = $1 AND o.account = auth.uid()
+      AND NOT coalesce((auth.jwt() ->> 'is_anonymous')::boolean, false));
 $$;
 REVOKE ALL ON FUNCTION secure_telemetry_private.owns(uuid) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION secure_telemetry_private.owns(uuid) TO authenticated;
+
+CREATE FUNCTION secure_telemetry_private.can_read(driver uuid)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT secure_telemetry_private.owns($1) OR EXISTS (
+    SELECT 1 FROM secure_telemetry_private.viewers v
+    WHERE v.driver = $1 AND v.account = auth.uid()
+      AND NOT coalesce((auth.jwt() ->> 'is_anonymous')::boolean, false));
+$$;
+REVOKE ALL ON FUNCTION secure_telemetry_private.can_read(uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION secure_telemetry_private.can_read(uuid) TO authenticated;
 
 DO $$
 DECLARE item record; predicate text;
@@ -40,13 +56,28 @@ BEGIN
       RAISE EXCEPTION 'Review existing telemetry policies on % before cutover', item.name;
     END IF;
     IF item.link = 'session_id' THEN
-      predicate := format('EXISTS (SELECT 1 FROM public.drive_sessions d WHERE d.id = %I.session_id AND secure_telemetry_private.owns(d.profile_id))', item.name);
+      predicate := format('EXISTS (SELECT 1 FROM public.drive_sessions d WHERE d.id = %I.session_id AND secure_telemetry_private.can_read(d.profile_id))', item.name);
     ELSE
-      predicate := format('secure_telemetry_private.owns(%I)', item.link);
+      predicate := format('secure_telemetry_private.can_read(%I)', item.link);
     END IF;
     EXECUTE format('REVOKE ALL ON public.%I FROM PUBLIC, anon, authenticated', item.name);
     EXECUTE format('GRANT SELECT ON public.%I TO authenticated', item.name);
     EXECUTE format('CREATE POLICY secure_read_v1 ON public.%I FOR SELECT TO authenticated USING (%s)', item.name, predicate);
+  END LOOP;
+END $$;
+
+-- These legacy feeds have no verified account/driver linkage. Retain every row.
+DO $$
+DECLARE relation text;
+BEGIN
+  FOREACH relation IN ARRAY ARRAY['incidents', 'test_readings'] LOOP
+    IF to_regclass(format('public.%I', relation)) IS NULL THEN CONTINUE; END IF;
+    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', relation);
+    EXECUTE format('REVOKE ALL ON public.%I FROM PUBLIC, anon, authenticated', relation);
+    EXECUTE format('CREATE POLICY secure_quarantine_v1 ON public.%I AS RESTRICTIVE FOR ALL TO anon, authenticated USING (false) WITH CHECK (false)', relation);
+    IF EXISTS (SELECT FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = relation) THEN
+      EXECUTE format('ALTER PUBLICATION supabase_realtime DROP TABLE public.%I', relation);
+    END IF;
   END LOOP;
 END $$;
 
@@ -62,28 +93,30 @@ DROP POLICY IF EXISTS "archives prototype insert" ON storage.objects;
 DROP POLICY IF EXISTS "archives prototype update" ON storage.objects;
 DROP POLICY IF EXISTS "archives prototype delete" ON storage.objects;
 UPDATE storage.buckets SET public = false WHERE id = 'session-archives';
-CREATE FUNCTION secure_telemetry_private.owns_archive(object_name text)
+CREATE FUNCTION secure_telemetry_private.archive_access(object_name text, write_access boolean)
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
   SELECT EXISTS (SELECT 1 FROM public.drive_sessions d
     WHERE $1 ~ '^[0-9a-f-]{36}(-[0-9a-f]{64})?\.ppga$'
-      AND d.id::text = left($1,36) AND secure_telemetry_private.owns(d.profile_id));
+      AND d.id::text = left($1,36)
+      AND CASE WHEN $2 THEN secure_telemetry_private.owns(d.profile_id)
+               ELSE secure_telemetry_private.can_read(d.profile_id) END);
 $$;
-REVOKE ALL ON FUNCTION secure_telemetry_private.owns_archive(text) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION secure_telemetry_private.owns_archive(text) TO authenticated;
+REVOKE ALL ON FUNCTION secure_telemetry_private.archive_access(text, boolean) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION secure_telemetry_private.archive_access(text, boolean) TO authenticated;
 
 -- Restrictive rules also apply if other bucket policies are present.
 CREATE POLICY archive_no_anon_v1 ON storage.objects AS RESTRICTIVE FOR ALL TO anon
   USING (bucket_id <> 'session-archives') WITH CHECK (bucket_id <> 'session-archives');
 CREATE POLICY archive_read_fence_v1 ON storage.objects AS RESTRICTIVE FOR SELECT TO authenticated
-  USING (bucket_id <> 'session-archives' OR secure_telemetry_private.owns_archive(name));
+  USING (bucket_id <> 'session-archives' OR secure_telemetry_private.archive_access(name, false));
 CREATE POLICY archive_read_v1 ON storage.objects FOR SELECT TO authenticated
-  USING (bucket_id = 'session-archives' AND secure_telemetry_private.owns_archive(name));
+  USING (bucket_id = 'session-archives' AND secure_telemetry_private.archive_access(name, false));
 CREATE POLICY archive_insert_fence_v1 ON storage.objects AS RESTRICTIVE FOR INSERT TO authenticated
   WITH CHECK (bucket_id <> 'session-archives' OR
-    (name ~ '^[0-9a-f-]{36}-[0-9a-f]{64}\.ppga$' AND secure_telemetry_private.owns_archive(name)));
+    (name ~ '^[0-9a-f-]{36}-[0-9a-f]{64}\.ppga$' AND secure_telemetry_private.archive_access(name, true)));
 CREATE POLICY archive_insert_v1 ON storage.objects FOR INSERT TO authenticated
   WITH CHECK (bucket_id = 'session-archives' AND name ~ '^[0-9a-f-]{36}-[0-9a-f]{64}\.ppga$'
-    AND secure_telemetry_private.owns_archive(name));
+    AND secure_telemetry_private.archive_access(name, true));
 CREATE POLICY archive_no_update_v1 ON storage.objects AS RESTRICTIVE FOR UPDATE TO authenticated
   USING (bucket_id <> 'session-archives') WITH CHECK (bucket_id <> 'session-archives');
 CREATE POLICY archive_no_delete_v1 ON storage.objects AS RESTRICTIVE FOR DELETE TO authenticated
