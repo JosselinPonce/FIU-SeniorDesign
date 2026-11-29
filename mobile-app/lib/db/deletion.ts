@@ -1,4 +1,4 @@
-import { STANDALONE_DEMO } from '../buildProfile';
+import { STANDALONE_DEMO, SECURE_TELEMETRY_RELEASE } from '../buildProfile';
 import { telemetryAllowed } from './telemetryPolicy';
 /**
  * Deleting data -- on this phone AND in Supabase.
@@ -44,7 +44,7 @@ async function writeQueue(q: Pending[]) {
 
 /** One cloud deletion. Returns true when the server confirmed it. */
 async function cloudDelete(p: Pending): Promise<boolean> {
-  if (!await telemetryAllowed()) return false;
+  if (SECURE_TELEMETRY_RELEASE || !await telemetryAllowed()) return false;
   try {
     const files = new Set(p.files);
     if (p.table === 'driver_profiles') {
@@ -77,7 +77,7 @@ async function settle(p: Pending): Promise<'cloud' | 'queued' | 'local'> {
 
 export function processPendingDeletes(): Promise<number> {
   return serializeCloudWrite(async () => {
-    if (!await telemetryAllowed()) return 0;
+    if (SECURE_TELEMETRY_RELEASE || !await telemetryAllowed()) return 0;
     const queue = await readQueue();
     const left: Pending[] = [];
     for (const item of queue) if (!await cloudDelete(item)) left.push(item);
@@ -95,7 +95,7 @@ const archivePath = (sessionId: string) => `${sessionId}.ppga`;
 export function deleteDriverEverywhere(profileId: string, onLocalDeleted?: () => Promise<void>): Promise<'cloud' | 'queued' | 'local'> {
   return serializeCloudWrite(async () => {
     const db = await getDatabase();
-    const queue = STANDALONE_DEMO ? null : await readQueue();
+    const queue = (STANDALONE_DEMO || SECURE_TELEMETRY_RELEASE) ? null : await readQueue();
     let item!: Pending;
     await db.withExclusiveTransactionAsync(async tx => {
       const profile = await tx.getFirstAsync<{ id: string }>('SELECT id FROM driver_profiles WHERE id = ?', [profileId]);
@@ -123,14 +123,14 @@ export function deleteDriverEverywhere(profileId: string, onLocalDeleted?: () =>
     });
     // Publish the committed local change before waiting on the remote copy.
     await onLocalDeleted?.();
-    return STANDALONE_DEMO ? 'local' : settle(item);
+    return (STANDALONE_DEMO || SECURE_TELEMETRY_RELEASE) ? 'local' : settle(item);
   });
 }
 
 export function deleteDriveEverywhere(sessionId: string, profileId: string): Promise<'cloud' | 'queued' | 'local'> {
   return serializeCloudWrite(async () => {
     const db = await getDatabase();
-    const queue = STANDALONE_DEMO ? null : await readQueue();
+    const queue = (STANDALONE_DEMO || SECURE_TELEMETRY_RELEASE) ? null : await readQueue();
     let item!: Pending;
     await db.withExclusiveTransactionAsync(async tx => {
       const session = await tx.getFirstAsync<{ status: string; storage_mode: string }>(
@@ -145,7 +145,7 @@ export function deleteDriveEverywhere(sessionId: string, profileId: string): Pro
       if (queue) await tx.runAsync("INSERT INTO app_settings(key,value) VALUES ('pending_deletes', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         [JSON.stringify([...queue, item])]);
     });
-    return STANDALONE_DEMO ? 'local' : settle(item);
+    return (STANDALONE_DEMO || SECURE_TELEMETRY_RELEASE) ? 'local' : settle(item);
   });
 }
 

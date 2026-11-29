@@ -1,4 +1,4 @@
-import { STANDALONE_DEMO } from '../buildProfile';
+import { STANDALONE_DEMO, SECURE_TELEMETRY_RELEASE } from '../buildProfile';
 import { VOICECHECK_BASIC_OFFLINE } from '../voice/basicOfflineAcknowledgment';
 import type { AnswerScope } from '../voice/voiceCheck';
 import { SENSI_MODE } from '../assistant/mode';
@@ -554,7 +554,8 @@ export function useDriveSession() {
               dispatch({ type: 'rollover', session: next });
               void (async () => {
                 if (old.storage_mode === 'full') await foldSession(old.id, 'smart-wheel-app').catch(() => null);
-                await live.finish(old.id);
+                if (SECURE_TELEMETRY_RELEASE) void live.finish(old.id);
+                else await live.finish(old.id);
               })();
               live.follow(next.id);
             }
@@ -722,7 +723,7 @@ export function useDriveSession() {
         dispatch({ type: 'baseline', baseline: context.baseline, trend: context.trend });
       },
     });
-    if (!STANDALONE_DEMO) void syncProfiles().catch(() => undefined);
+    if (!STANDALONE_DEMO || SECURE_TELEMETRY_RELEASE) void syncProfiles().catch(() => undefined);
   }, [safety]);
 
   const closeProfileEdit = useCallback(() => { profileEdit.current = null; }, []);
@@ -734,8 +735,11 @@ export function useDriveSession() {
     finally { closeProfileEdit(); }
   }, [beginProfileEdit, saveProfileEdit, closeProfileEdit, state.safety.check, state.safety.demo]);
   useEffect(() => {
-    if (STANDALONE_DEMO) return;
-    const timer = setInterval(() => { void processPendingDeletes().then(() => syncProfiles()).catch(() => undefined); }, 60_000);
+    if (STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE) return;
+    const timer = setInterval(() => {
+      const retry = SECURE_TELEMETRY_RELEASE ? syncToSupabase() : processPendingDeletes().then(() => syncProfiles());
+      void retry.catch(() => undefined);
+    }, 60_000);
     return () => clearInterval(timer);
   }, []);
 
@@ -790,7 +794,8 @@ export function useDriveSession() {
           dispatch({ type: 'fold', fold: { state: 'failed', error: e instanceof Error ? e.message : String(e) } });
         }
       }
-      await live.finish(ended.id);
+      if (SECURE_TELEMETRY_RELEASE) void live.finish(ended.id);
+      else await live.finish(ended.id);
       if (state.driver) {
         // This drive now counts toward the baseline and the weekly trend. An
         // elevated trend is logged once per week as an advisory on this drive.

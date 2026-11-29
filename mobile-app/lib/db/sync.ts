@@ -19,7 +19,7 @@ import { telemetryAllowed } from './telemetryPolicy';
 import { syncProfiles } from './profileSync';
 import { getDatabase } from './database';
 import { LiveUploader } from './liveSync';
-import { processPendingDeletes } from './deletion';
+import { SECURE_TELEMETRY_RELEASE } from '../buildProfile';
 
 export type SyncResult = {
   profiles: number;
@@ -37,14 +37,19 @@ export type SyncResult = {
  * Only *finished* sessions: an active one is being streamed live already.
  */
 export async function syncToSupabase(profileId?: string): Promise<SyncResult> {
-  if (!await telemetryAllowed()) return { profiles: 0, sessions: 0, events: 0, errors: [] };
-  await processPendingDeletes(); // deletions made offline go first
+  if (SECURE_TELEMETRY_RELEASE) profileId = (await (await import('./secureTelemetry')).secureApproval(profileId).catch(() => null))?.driver;
+  if ((SECURE_TELEMETRY_RELEASE && !profileId) || !await telemetryAllowed(profileId)) return { profiles: 0, sessions: 0, events: 0, errors: [] };
   const db = await getDatabase();
   const pending = await db.getAllAsync<{ id: string; n: number }>(
     `SELECT s.id, (SELECT COUNT(*) FROM telemetry_events e
                    WHERE e.session_id = s.id AND e.sync_status = 'local') AS n
      FROM drive_sessions s
-     WHERE s.sync_status = 'local' AND s.status != 'active' AND (? IS NULL OR s.profile_id = ?)
+     WHERE (s.sync_status = 'local'
+       OR EXISTS (SELECT 1 FROM telemetry_events WHERE session_id=s.id AND sync_status='local')
+       OR EXISTS (SELECT 1 FROM drive_alerts WHERE session_id=s.id AND sync_status='local')
+       OR EXISTS (SELECT 1 FROM session_archives WHERE session_id=s.id AND sync_status='local')
+       OR EXISTS (SELECT 1 FROM threshold_history WHERE profile_id=s.profile_id AND sync_status='local'))
+       AND s.status != 'active' AND (? IS NULL OR s.profile_id = ?)
      ORDER BY s.started_at`, [profileId ?? null, profileId ?? null],
   );
   const profileResult = await syncProfiles(profileId);
@@ -54,7 +59,7 @@ export async function syncToSupabase(profileId?: string): Promise<SyncResult> {
     await up.finish(s.id);
     if (up.status.lastError) {
       result.errors.push(up.status.lastError);
-      break; // offline: the rest would fail the same way
+      continue; // A conflicting drive must not block unrelated drives.
     }
     result.sessions += 1;
     result.events += s.n;
@@ -66,8 +71,12 @@ export async function syncToSupabase(profileId?: string): Promise<SyncResult> {
 export async function pendingCount(profileId: string): Promise<{ profiles: number; sessions: number; events: number }> {
   const db = await getDatabase();
   const s = await db.getFirstAsync<{ c: number }>(
-    `SELECT COUNT(*) AS c FROM drive_sessions
-     WHERE sync_status = 'local' AND status != 'active' AND profile_id = ?`, [profileId],
+    `SELECT COUNT(*) AS c FROM drive_sessions s
+     WHERE status != 'active' AND profile_id = ? AND (sync_status = 'local'
+       OR EXISTS (SELECT 1 FROM telemetry_events WHERE session_id=s.id AND sync_status='local')
+       OR EXISTS (SELECT 1 FROM drive_alerts WHERE session_id=s.id AND sync_status='local')
+       OR EXISTS (SELECT 1 FROM session_archives WHERE session_id=s.id AND sync_status='local')
+       OR EXISTS (SELECT 1 FROM threshold_history WHERE profile_id=s.profile_id AND sync_status='local'))`, [profileId],
   );
   const e = await db.getFirstAsync<{ c: number }>(
     "SELECT COUNT(*) AS c FROM telemetry_events e JOIN drive_sessions s ON s.id = e.session_id WHERE e.sync_status = 'local' AND s.profile_id = ?", [profileId],

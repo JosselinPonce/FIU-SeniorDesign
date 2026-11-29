@@ -2,3 +2,5 @@
 // builds keep their existing behavior unless the standalone profile is selected.
 export const STANDALONE_DEMO = process.env.EXPO_PUBLIC_DRIVESENSE_PROFILE === 'standalone-demo';
 export const TELEMETRY_HOLD_KEY = 'telemetry_sync_resume_required';
+
+export const SECURE_TELEMETRY_RELEASE = STANDALONE_DEMO && process.env.EXPO_PUBLIC_DRIVESENSE_TELEMETRY === 'secure-release';

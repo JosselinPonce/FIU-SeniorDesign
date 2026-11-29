@@ -1,4 +1,4 @@
-import { STANDALONE_DEMO } from '../lib/buildProfile';
+import { STANDALONE_DEMO, SECURE_TELEMETRY_RELEASE } from '../lib/buildProfile';
 import { VoiceCheckLanguageScope } from '../lib/i18n/LanguageProvider';
 import { traceVoiceCheckUI } from '../lib/voice/responsivenessDiagnostics';
 import { LocalizedPressable as Pressable, LocalizedText as Text } from '../lib/i18n/native';
@@ -234,7 +234,8 @@ export function DriveView(props: { drive: Drive; demoView?: boolean; busy: boole
             <Row
               label="Cloud sync"
               value={
-                STANDALONE_DEMO ? 'Unavailable in this demonstration'
+                SECURE_TELEMETRY_RELEASE && !d.live?.lastPushAt ? 'Waiting for authorized cloud upload'
+                  : STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE ? 'Unavailable in this demonstration'
                   : d.live?.ok === false
                   ? 'queued (offline)'
                   : d.live?.lastPushAt
@@ -268,7 +269,7 @@ export function DriveView(props: { drive: Drive; demoView?: boolean; busy: boole
           <Text style={st.body}>
             Waveform folded: {d.fold.info.sample_count.toLocaleString()} samples → {fmtBytes(d.fold.info.packed_bytes)} (×
             {(d.fold.info.raw_bytes / d.fold.info.packed_bytes).toFixed(1)} smaller, verified).{' '}
-            {STANDALONE_DEMO ? '' : d.live?.archive === 'uploaded' ? 'Backed up to the cloud.' : d.live?.archive === 'failed' ? 'Cloud backup will retry.' : ''}
+            {STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE ? '' : d.live?.archive === 'uploaded' ? 'Backed up to the cloud.' : d.live?.archive === 'failed' ? 'Cloud backup will retry.' : ''}
           </Text>
         ) : null}
         {d.fold.state === 'failed' ? <Text style={[st.body, { color: C.bad }]}>Archive not created: {d.fold.error}. Raw data kept.</Text> : null}

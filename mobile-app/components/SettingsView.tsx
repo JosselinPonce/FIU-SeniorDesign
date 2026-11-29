@@ -1,4 +1,4 @@
-import { STANDALONE_DEMO } from '../lib/buildProfile';
+import { STANDALONE_DEMO, SECURE_TELEMETRY_RELEASE } from '../lib/buildProfile';
 import { resumeTelemetry, telemetryMode, type TelemetryMode } from '../lib/db/telemetryPolicy';
 import { VoiceCheckTesting } from './VoiceCheckTesting';
 import { SettingsGroup, SettingsRow } from './SettingsGroup';
@@ -11,7 +11,7 @@ import { displayBmi, maskedContactPhone } from '../lib/ui/profileSummary';
 import { RealContactDemoConfirmation } from './RealContactDemoConfirmation';
 import { contactPhone } from '../lib/analysis/safetyController';
 import { ScreenHeader, ScreenHeading } from './ScreenHeader';
-import { LocalizedAlert as Alert, LocalizedPressable as Pressable, LocalizedText as Text } from '../lib/i18n/native';
+import { LocalizedAlert as Alert, LocalizedPressable as Pressable, LocalizedText as Text, LocalizedTextInput as TextInput } from '../lib/i18n/native';
 import { simulationCompletion } from '../lib/assistant/safetyConversation';
 import { settingsSwitchColors } from '../lib/ui/settingsSwitch';
 import { REHEARSAL_SAFETY_REVISION } from '../lib/voice/phoneHandoff';
@@ -109,13 +109,13 @@ export function SettingsView(props: {
   const [direct, setDirect] = useState(false);
   const [syncMsg, setSyncMsg] = useState('');
   const [syncing, setSyncing] = useState(false);
-  const [cloudMode, setCloudMode] = useState<TelemetryMode>(STANDALONE_DEMO ? 'standalone' : 'available');
+  const [cloudMode, setCloudMode] = useState<TelemetryMode>(SECURE_TELEMETRY_RELEASE ? 'held' : STANDALONE_DEMO ? 'standalone' : 'available');
   useEffect(() => {
-    if (STANDALONE_DEMO || (page !== 'data' && page !== 'cloud_sync')) return;
+    if ((STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE) || (page !== 'data' && page !== 'cloud_sync')) return;
     let current = true;
-    void telemetryMode().then(mode => { if (current) setCloudMode(mode); });
+    void telemetryMode(d.driver?.id).then(mode => { if (current) setCloudMode(mode); });
     return () => { current = false; };
-  }, [page]);
+  }, [page, d.driver?.id]);
   const cloudNotice = cloudMode === 'standalone' ? 'Cloud synchronization is unavailable in this demonstration.'
     : 'Cloud synchronization is paused. Waiting items remain on this phone.';
   const [waiting, setWaiting] = useState<Awaited<ReturnType<typeof pendingCount>> | null>(null);
@@ -181,10 +181,31 @@ export function SettingsView(props: {
       setStartingScenario(false);
     }
   }
+  const [telemetryEmail, setTelemetryEmail] = useState('');
+  const [telemetryPassword, setTelemetryPassword] = useState('');
+  async function authorizeTelemetry() {
+    const profileId = d.driver?.id;
+    if (!profileId) return;
+    setSyncing(true);
+    try {
+      const secure = await import('../lib/db/secureTelemetry');
+      if (await secure.approveSecureTelemetry(profileId, telemetryEmail, telemetryPassword)) {
+        setCloudMode('available');
+        setSyncMsg('');
+      } else {
+        setSyncMsg('Could not verify dashboard access for this driver.');
+      }
+    } catch {
+      setSyncMsg('Could not verify dashboard access for this driver.');
+    } finally {
+      setTelemetryPassword('');
+      setSyncing(false);
+    }
+  }
   const now = Date.now();
 
   async function uploadBacklog() {
-    if (await telemetryMode() !== 'available') return;
+    if (await telemetryMode(d.driver?.id) !== 'available') { setCloudMode('held'); return; }
     setSyncing(true);
     try {
       const profileId = d.driver?.id;
@@ -234,7 +255,7 @@ export function SettingsView(props: {
         <Text localize={false} style={st.note}>{d.driver?.display_name}</Text>
         <Text style={st.note}>{d.driver?.emergency_phone ? `Emergency contact: ${d.driver.emergency_name || 'Saved contact'} · ${maskedContactPhone(d.driver.emergency_phone)}` : 'No emergency contact configured. Saved-contact phone handoff is unavailable.'}</Text>
         <Btn title="Edit Driver Profile" onPress={() => props.onEditProfile(page)} />
-        <InformationButton title="Profile storage" body={STANDALONE_DEMO ? "Profiles and emergency contacts are saved on this phone. Cloud synchronization is unavailable in this demonstration." : "Profiles are saved on this phone. Cloud updates retry when online; emergency contacts stay on this phone."} />
+        <InformationButton title="Profile storage" body={SECURE_TELEMETRY_RELEASE ? "Profiles are saved on this phone. Dashboard uploads require verified ownership." : STANDALONE_DEMO ? "Profiles and emergency contacts are saved on this phone. Cloud synchronization is unavailable in this demonstration." : "Profiles are saved on this phone. Cloud updates retry when online; emergency contacts stay on this phone."} />
         {d.hasActiveSession ? <Text style={st.note}>End and save the current drive before editing.</Text> : null}
       </Card>
       {d.driver && props.onDeleteDriver ? <Btn title="Delete Driver Profile" kind="danger"
@@ -407,14 +428,24 @@ export function SettingsView(props: {
       {page === 'what_to_save' ? <>
         <SettingsGroup>
           {MODES.map((m, index) => <SettingsRow key={m.key} divider={index > 0}
-            title={m.title} subtitle={STANDALONE_DEMO && m.key === 'full' ? 'Saves raw sensor waveforms on this phone only. Use only with the driver’s consent.' : m.body} selected={d.storageMode === m.key} disabled={d.hasActiveSession}
+            title={m.title} subtitle={STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE && m.key === 'full' ? 'Saves raw sensor waveforms on this phone only. Use only with the driver’s consent.' : m.body} selected={d.storageMode === m.key} disabled={d.hasActiveSession}
             onPress={() => void d.setStorageMode(m.key)} />)}
         </SettingsGroup>
         {d.hasActiveSession ? <Text style={st.note}>Applies from the next drive.</Text> : null}
       </> : null}
       {page === 'cloud_sync' ? cloudMode !== 'available' ? <>
         <Text style={st.note}>{cloudNotice}</Text>
-        {cloudMode === 'held' ? <Btn title="Resume cloud synchronization" onPress={() => Alert.alert(
+        {SECURE_TELEMETRY_RELEASE ? <>
+          <Text style={st.note} localize={false}>{d.driver?.display_name}</Text>
+          <Text style={st.note}>Verify this driver’s local history before enabling dashboard uploads. Cloud deletions stay paused.</Text>
+          <TextInput accessibilityLabel="Dashboard email" autoCapitalize="none" autoCorrect={false} keyboardType="email-address"
+            value={telemetryEmail} onChangeText={setTelemetryEmail} editable={!syncing} style={st.note} />
+          <TextInput accessibilityLabel="Dashboard password" secureTextEntry value={telemetryPassword}
+            onChangeText={setTelemetryPassword} editable={!syncing} style={st.note} />
+          <Btn title="Verify ownership and enable uploads" disabled={syncing || !telemetryEmail.trim() || !telemetryPassword || d.hasActiveSession}
+            onPress={() => void authorizeTelemetry()} />
+          {syncMsg ? <Text style={st.note}>{syncMsg}</Text> : null}
+        </> : cloudMode === 'held' ? <Btn title="Resume cloud synchronization" onPress={() => Alert.alert(
           'Resume cloud synchronization?', 'Waiting uploads and removals may be sent to the cloud after you resume.',
           [{ text: 'Cancel', style: 'cancel' }, { text: 'Resume', onPress: () => {
             void resumeTelemetry().then(resumed => { if (resumed) setCloudMode('available'); })
@@ -422,6 +453,10 @@ export function SettingsView(props: {
           } }])} /> : null}
       </> : <>
         <SettingsGroup>
+          {SECURE_TELEMETRY_RELEASE ? <SettingsRow title="Pause cloud synchronization" onPress={() => {
+            void import('../lib/db/secureTelemetry').then(module => module.pauseSecureTelemetry()).then(() => setCloudMode('held'))
+              .catch(() => setSyncMsg('Could not pause cloud synchronization.'));
+          }} /> : null}
           <SettingsRow title="Upload waiting profiles and drives" disabled={syncing} onPress={uploadBacklog} />
           {waiting ? <>
             <SettingsRow divider title="Waiting profiles" subtitle={String(waiting.profiles)} />

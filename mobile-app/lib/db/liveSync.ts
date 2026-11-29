@@ -1,4 +1,4 @@
-import { STANDALONE_DEMO } from '../buildProfile';
+import { STANDALONE_DEMO, SECURE_TELEMETRY_RELEASE } from '../buildProfile';
 import { telemetryAllowed } from './telemetryPolicy';
 import { serializeCloudWrite } from './cloudWrites';
 /**
@@ -75,7 +75,7 @@ export class LiveUploader {
 
   /** Begins streaming a session. Safe to call again for a new session. */
   follow(sessionId: string) {
-    if (STANDALONE_DEMO) return;
+    if (STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE) return;
     this.sessionId = sessionId;
     this.status.pushed = 0;
     this.status.archive = 'none';
@@ -86,7 +86,7 @@ export class LiveUploader {
   /** Final flush for a session that just ended: end time, remaining rows,
    *  alerts, and the folded archive if there is one. */
   async finish(sessionId: string): Promise<void> {
-    if (STANDALONE_DEMO) return;
+    if (STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE) return;
     if (this.sessionId === sessionId) this.sessionId = null;
     if (!this.sessionId && this.timer) {
       clearInterval(this.timer);
@@ -130,7 +130,8 @@ export class LiveUploader {
   /** Upsert that drops `newerKeys` for a table whose database lacks them
    *  (older SQL applied), per table, so one missing column never costs the
    *  others -- e.g. the v3 heartbeat keeps working without the v4 profile fields. */
-  private async upsert(table: string, rows: Record<string, unknown>[], newerKeys: string[]) {
+  private async upsert(driver: string, table: string, rows: Record<string, unknown>[], newerKeys: string[]) {
+    if (SECURE_TELEMETRY_RELEASE) return (await import('./secureTelemetry')).writeSecureTelemetry(driver, table, rows);
     const strip = (r: Record<string, unknown>) => {
       const c = { ...r };
       for (const k of newerKeys) delete c[k];
@@ -147,11 +148,15 @@ export class LiveUploader {
   }
 
   private async push(sessionId: string, final: boolean): Promise<void> {
-    if (STANDALONE_DEMO || !await telemetryAllowed()) return;
+    if (STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE) return;
     try {
       const db = await getDatabase();
       const session = await db.getFirstAsync<DriveSession>('SELECT * FROM drive_sessions WHERE id = ?', [sessionId]);
       if (!session) return;
+      if (!await telemetryAllowed(session.profile_id)) {
+        if (final && SECURE_TELEMETRY_RELEASE) this.report('Telemetry authorization is unavailable.');
+        return;
+      }
 
       if (this.profilePushed !== session.profile_id || final) {
         const profile = await db.getFirstAsync<DriverProfile>('SELECT * FROM driver_profiles WHERE id = ?', [
@@ -159,7 +164,7 @@ export class LiveUploader {
         ]);
         if (!profile) return;
         const err = await this.upsert(
-          'driver_profiles',
+          session.profile_id, 'driver_profiles',
           [
             cloudProfile(profile),
           ],
@@ -171,7 +176,7 @@ export class LiveUploader {
 
       // Session row every tick: it is the heartbeat.
       const err = await this.upsert(
-        'drive_sessions',
+        session.profile_id, 'drive_sessions',
         [
           {
             id: session.id,
@@ -202,7 +207,7 @@ export class LiveUploader {
         );
         if (events.length === 0) break;
         const e2 = await this.upsert(
-          'telemetry_events',
+          session.profile_id, 'telemetry_events',
           events.map((e) => ({
             id: e.id,
             session_id: e.session_id,
@@ -234,20 +239,21 @@ export class LiveUploader {
         if (events.length < BATCH_SIZE) break;
       }
 
-      await this.pushAlerts(sessionId);
-      await this.pushHistory(session.profile_id);
+      const alerts = await this.pushAlerts(session.profile_id, sessionId);
+      const history = await this.pushHistory(session.profile_id);
       if (final && session.status !== 'active') {
-        await this.pushArchive(sessionId);
+        const archive = await this.pushArchive(session.profile_id, sessionId);
+        if (archive || alerts || history) return this.report(archive ?? alerts ?? history ?? null, pushed);
         await db.runAsync("UPDATE drive_sessions SET sync_status = 'synced' WHERE id = ?", [sessionId]);
       }
-      this.report(null, pushed);
+      this.report(alerts ?? history ?? null, pushed);
     } catch (e) {
       // Offline or DNS failure: stay quiet, the next tick retries.
       this.report(e instanceof Error ? e.message : String(e));
     }
   }
 
-  private async pushAlerts(sessionId: string) {
+  private async pushAlerts(driver: string, sessionId: string) {
     const db = await getDatabase();
     const alerts = await db.getAllAsync<DriveAlertRow>(
       "SELECT * FROM drive_alerts WHERE session_id = ? AND sync_status = 'local'",
@@ -256,12 +262,20 @@ export class LiveUploader {
     if (!alerts.length) return;
     const body = alerts.map(({ sync_status: _s, escalated, ...a }) => ({ ...a, escalated: escalated === 1 }));
     // level/channel/answer_confidence are v4 columns: dropped automatically on an older database.
-    const error = await this.upsert('drive_alerts', body, ['level', 'channel', 'answer_confidence']);
-    if (error) return; // table missing on an old database: alerts stay local, retried later
-    await db.runAsync(
-      `UPDATE drive_alerts SET sync_status = 'synced' WHERE id IN (${alerts.map(() => '?').join(',')})`,
-      alerts.map((a) => a.id),
-    );
+    const error = await this.upsert(driver, 'drive_alerts', body, ['level', 'channel', 'answer_confidence']);
+    if (error) return error.message;
+    // A safety answer can update the local row while the earlier draft is uploading.
+    await db.withExclusiveTransactionAsync(async tx => {
+      for (const alert of alerts) {
+        await tx.runAsync(
+          `UPDATE drive_alerts SET sync_status='synced' WHERE id=? AND value IS ? AND prompted_at IS ?
+           AND response IS ? AND responded_at IS ? AND escalated IS ? AND level IS ? AND channel IS ?
+           AND answer_confidence IS ?`,
+          [alert.id, alert.value, alert.prompted_at, alert.response, alert.responded_at, alert.escalated,
+            alert.level ?? null, alert.channel ?? null, alert.answer_confidence ?? null],
+        );
+      }
+    });
   }
 
   /** Adaptation history rows for this driver (v7 table; skipped if missing). */
@@ -274,8 +288,8 @@ export class LiveUploader {
     if (!rows.length) return;
     const body = rows.map(({ sync_status: _s, ...r }) => r);
     this.status.bytesSent += JSON.stringify(body).length;
-    const { error } = await supabase.from('threshold_history').upsert(body, { onConflict: 'id' });
-    if (error) return;
+    const error = await this.upsert(profileId, 'threshold_history', body, []);
+    if (error) return error.message;
     await db.runAsync(
       `UPDATE threshold_history SET sync_status = 'synced' WHERE id IN (${rows.map(() => '?').join(',')})`,
       rows.map((r) => r.id),
@@ -283,43 +297,43 @@ export class LiveUploader {
   }
 
   /** Off-site copy of the folded archive (Storage) + its metadata row. */
-  private async pushArchive(sessionId: string) {
+  private async pushArchive(driver: string, sessionId: string) {
     const info = await archiveInfo(sessionId);
     if (!info || info.sync_status === 'synced') return;
     const bytes = await archiveBytes(sessionId);
-    if (!bytes) return;
+    if (!bytes) return 'Local waveform is unavailable.';
     this.status.archive = 'uploading';
     this.onStatus?.({ ...this.status });
-    const path = `${sessionId}.ppga`;
+    const path = SECURE_TELEMETRY_RELEASE ? `${sessionId}-${info.sha256}.ppga` : `${sessionId}.ppga`;
     // React Native: supabase-js wants an ArrayBuffer (Blob/File/FormData do
     // not work reliably there -- see the Supabase JS storage upload docs).
     const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
     this.status.bytesSent += bytes.byteLength;
-    const up = await supabase.storage
-      .from(ARCHIVE_BUCKET)
-      .upload(path, buf, { contentType: 'application/octet-stream', upsert: true });
-    if (up.error) {
+    const uploadError = SECURE_TELEMETRY_RELEASE
+      ? await (await import('./secureTelemetry')).uploadSecureArchive(driver, sessionId, info.sha256, buf)
+      : (await supabase.storage.from(ARCHIVE_BUCKET).upload(path, buf, { contentType: 'application/octet-stream', upsert: true })).error;
+    if (uploadError) {
       this.status.archive = 'failed';
-      return;
+      return 'Waveform upload is still pending.';
     }
-    const { error } = await supabase.from('session_archives').upsert(
-      {
-        session_id: sessionId,
-        format: 'PPGA',
-        format_version: info.format_version,
-        sample_rate_hz: info.sample_rate_hz,
-        sample_count: info.sample_count,
-        frame_count: info.frame_count,
-        raw_bytes: info.raw_bytes,
-        packed_bytes: info.packed_bytes,
-        sha256: info.sha256,
-        storage_path: path,
-      },
-      { onConflict: 'session_id' },
-    );
+    const metadata = {
+      session_id: sessionId,
+      format: 'PPGA',
+      format_version: info.format_version,
+      sample_rate_hz: info.sample_rate_hz,
+      sample_count: info.sample_count,
+      frame_count: info.frame_count,
+      raw_bytes: info.raw_bytes,
+      packed_bytes: info.packed_bytes,
+      sha256: info.sha256,
+      storage_path: path,
+    };
+    const error = SECURE_TELEMETRY_RELEASE
+      ? await (await import('./secureTelemetry')).writeSecureTelemetry(driver, 'session_archives', [metadata])
+      : (await supabase.from('session_archives').upsert(metadata, { onConflict: 'session_id' })).error;
     if (error) {
       this.status.archive = 'failed';
-      return;
+      return 'Waveform upload is still pending.';
     }
     const db = await getDatabase();
     await db.runAsync("UPDATE session_archives SET sync_status = 'synced' WHERE session_id = ?", [sessionId]);

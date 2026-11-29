@@ -1,5 +1,14 @@
 /** Presentation strings only. Parameters are opaque: never translate names, numbers or transcripts. */
 export const spanish: Record<string, string> = {
+  "Profiles are saved on this phone. Dashboard uploads require verified ownership.": "Los perfiles se guardan en este teléfono. Las cargas al panel requieren verificar la titularidad.",
+  "Waiting for authorized cloud upload": "Esperando una carga autorizada a la nube",
+  "Verify this driver’s local history before enabling dashboard uploads. Cloud deletions stay paused.": "Comprueba el historial local de este conductor antes de habilitar las cargas al panel. Las eliminaciones en la nube siguen en pausa.",
+  "Verify ownership and enable uploads": "Verificar la titularidad y habilitar las cargas",
+  "Dashboard email": "Correo electrónico del panel",
+  "Dashboard password": "Contraseña del panel",
+  "Could not verify dashboard access for this driver.": "No se pudo verificar el acceso al panel para este conductor.",
+  "Could not pause cloud synchronization.": "No se pudo pausar la sincronización en la nube.",
+  "Pause cloud synchronization": "Pausar la sincronización en la nube",
   "Cloud synchronization is unavailable in this demonstration.": "La sincronización en la nube no está disponible en esta demostración.",
   "Cloud synchronization is paused. Waiting items remain on this phone.": "La sincronización en la nube está en pausa. Los elementos pendientes se conservan en este teléfono.",
   "Profiles and emergency contacts are saved on this phone. Cloud synchronization is unavailable in this demonstration.": "Los perfiles y contactos de emergencia se guardan en este teléfono. La sincronización en la nube no está disponible en esta demostración.",
