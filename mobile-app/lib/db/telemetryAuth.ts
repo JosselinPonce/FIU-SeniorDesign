@@ -3,8 +3,13 @@ import { createClient, type Session } from '@supabase/supabase-js';
 import * as SecureStore from 'expo-secure-store';
 import { AppState } from 'react-native';
 
-const url = process.env.EXPO_PUBLIC_SUPABASE_URL;
-const key = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+const url = process.env.EXPO_PUBLIC_TELEMETRY_SUPABASE_URL;
+const key = process.env.EXPO_PUBLIC_TELEMETRY_SUPABASE_PUBLISHABLE_KEY;
+const askUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+const normalize = (endpoint: string | undefined) => endpoint?.replace(/\/$/, '').toLowerCase();
+
+export const telemetryProject = url && /^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(url) &&
+  key?.startsWith('sb_publishable_') && normalize(url) !== normalize(askUrl) ? { url, key } : null;
 const storageKey = 'drivesense-telemetry-auth-v1';
 const storage = {
   getItem: (name: string) => SecureStore.getItemAsync(name),
@@ -13,8 +18,8 @@ const storage = {
   }),
   removeItem: (name: string) => SecureStore.deleteItemAsync(name),
 };
-const client = url && /^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(url) && key?.startsWith('sb_publishable_')
-  ? createClient(url, key, { auth: { storageKey, storage, persistSession: true, autoRefreshToken: false, detectSessionInUrl: false } })
+const client = telemetryProject
+  ? createClient(telemetryProject.url, telemetryProject.key, { auth: { storageKey, storage, persistSession: true, autoRefreshToken: false, detectSessionInUrl: false } })
   : null;
 
 type Credential = { userId: string; token: string; revision: number; expiresAt: number };
@@ -60,7 +65,7 @@ export const telemetryAuth = {
   },
   async enroll(email: string, code: string) {
     if (!client || enrolling || AppState.currentState !== 'active' ||
-        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(code)) return false;
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6,10}$/.test(code)) return false;
     enrolling = true;
     try {
       const { data, error } = await client.auth.verifyOtp({ email, token: code, type: 'email' });

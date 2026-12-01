@@ -24,7 +24,7 @@ const otherAccount = '30000000-0000-4000-8000-000000000004';
 test('telemetry enrollment exchanges a one-time code and restores only its own Keychain session', async () => {
   const values = new Map<string, string>();
   const env = process.env;
-  process.env = { ...env, EXPO_PUBLIC_SUPABASE_URL: 'https://fixture.supabase.co', EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_fixture' };
+  process.env = { ...env, EXPO_PUBLIC_SUPABASE_URL: 'https://ask-fixture.supabase.co', EXPO_PUBLIC_TELEMETRY_SUPABASE_URL: 'https://fixture.supabase.co', EXPO_PUBLIC_TELEMETRY_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_fixture' };
   let exchanges = 0;
   let telemetryAccount = false;
   let active = 'active';
@@ -40,7 +40,9 @@ test('telemetry enrollment exchanges a one-time code and restores only its own K
       },
       deleteItemAsync: async (key: string) => { values.delete(key); },
     },
-    '@supabase/supabase-js': { createClient: (_url: string, _key: string, { auth }: any) => {
+    '@supabase/supabase-js': { createClient: (url: string, key: string, { auth }: any) => {
+      assert.equal(url, 'https://fixture.supabase.co');
+      assert.equal(key, 'sb_publishable_fixture');
       assert.equal(auth.storageKey, 'drivesense-telemetry-auth-v1');
       assert.equal(auth.persistSession, true);
       let notify: (event: string, session: any) => void = never;
@@ -51,7 +53,7 @@ test('telemetry enrollment exchanges a one-time code and restores only its own K
         },
         startAutoRefresh() {},
         async verifyOtp(input: unknown) {
-          assert.deepEqual(input, { email: 'telemetry@example.net', token: '123456', type: 'email' });
+          assert.deepEqual(input, { email: 'telemetry@example.net', token: '12345678', type: 'email' });
           exchanges++;
           const session = { access_token: 'fixture', expires_at: Date.now() / 1000 + 3600,
             user: { id: account, role: 'authenticated', app_metadata: { telemetry_enrolled: telemetryAccount } } };
@@ -71,22 +73,26 @@ test('telemetry enrollment exchanges a one-time code and restores only its own K
     await Promise.resolve();
     assert.equal(await first.enroll('telemetry@example.net', 'invalid'), false);
     assert.equal(exchanges, 0);
-    assert.equal(await first.enroll('telemetry@example.net', '123456'), false);
+    assert.equal(await first.enroll('telemetry@example.net', '12345678'), false);
     assert.equal(values.size, 0);
     telemetryAccount = true;
-    assert.equal(await first.enroll('telemetry@example.net', '123456'), true);
+    assert.equal(await first.enroll('telemetry@example.net', '12345678'), true);
     const relaunched = setup();
     await Promise.resolve();
     assert.equal(relaunched.cachedCredential()?.userId, account);
     assert.equal(exchanges, 2);
     active = 'background';
     assert.equal(relaunched.cachedCredential(), null);
+    active = 'active';
+    process.env.EXPO_PUBLIC_TELEMETRY_SUPABASE_URL = 'https://ask-fixture.supabase.co/';
+    assert.equal(await setup().enroll('telemetry@example.net', '12345678'), false);
+    assert.equal(exchanges, 2);
   } finally { process.env = env; }
 });
 
 test('explicit owner verification gates Release data, expires fail-closed, and leaves legacy transport blocked', async () => {
   const env = process.env;
-  process.env = { ...env, EXPO_PUBLIC_SUPABASE_URL: 'https://fixture.supabase.co', EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_fixture' };
+  process.env = { ...env, EXPO_PUBLIC_SUPABASE_URL: 'https://ask-fixture.supabase.co', EXPO_PUBLIC_TELEMETRY_SUPABASE_URL: 'https://fixture.supabase.co', EXPO_PUBLIC_TELEMETRY_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_fixture' };
   const settings = new Map([
     [setting.TELEMETRY_HOLD_KEY, 'true'],
     ['secure_telemetry_v1_approval', account + ':' + driver],
@@ -121,7 +127,7 @@ test('explicit owner verification gates Release data, expires fail-closed, and l
         assert.equal(typeof options.accessToken, 'function');
         return client;
       } }, '@noble/hashes/sha2.js': {},
-      './telemetryAuth': { telemetryAuth: { cachedCredential: () => credential } }, './cloudWrites': { serializeCloudWrite: (fn: () => unknown) => fn() }, './database': { getDatabase: async () => db }, '../buildProfile': setting,
+      './telemetryAuth': { telemetryProject: { url: 'https://fixture.supabase.co', key: 'sb_publishable_fixture' }, telemetryAuth: { cachedCredential: () => credential } }, './cloudWrites': { serializeCloudWrite: (fn: () => unknown) => fn() }, './database': { getDatabase: async () => db }, '../buildProfile': setting,
     });
   let secure: any;
   try { secure = createSecure(); } finally { process.env = env; }
@@ -146,7 +152,7 @@ test('explicit owner verification gates Release data, expires fail-closed, and l
   reject = false;
   assert.equal(await secure.writeSecureTelemetry(driver, 'driver_profiles', [{ id: driver }]), null);
   assert.equal(uploads, 2);
-  process.env = { ...env, EXPO_PUBLIC_SUPABASE_URL: 'https://fixture.supabase.co', EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_fixture' };
+  process.env = { ...env, EXPO_PUBLIC_SUPABASE_URL: 'https://ask-fixture.supabase.co', EXPO_PUBLIC_TELEMETRY_SUPABASE_URL: 'https://fixture.supabase.co', EXPO_PUBLIC_TELEMETRY_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_fixture' };
   let relaunched: any;
   try { relaunched = createSecure(); } finally { process.env = env; }
   assert.equal((await relaunched.secureApproval(driver))?.driver, driver);

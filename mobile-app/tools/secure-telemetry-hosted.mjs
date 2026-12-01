@@ -10,7 +10,7 @@ const { TELEMETRY_STAGING_REF: ref, TELEMETRY_STAGING_PUBLISHABLE_KEY: key,
 assert.match(ref ?? '', /^[a-z0-9]{20}$/);
 assert.notEqual(ref, 'zikvdzzxdmusnmpljxsh', 'Production is forbidden');
 assert.match(key ?? '', /^sb_publishable_/);
-assert.ok(ownerEmail?.endsWith('@example.net') && otherEmail?.endsWith('@example.net') && viewerEmail?.endsWith('@example.net') && password && driver && /^\d{6}$/.test(enrollmentCode ?? ''));
+assert.ok(ownerEmail?.endsWith('@example.net') && otherEmail?.endsWith('@example.net') && viewerEmail?.endsWith('@example.net') && password && driver && /^\d{6,10}$/.test(enrollmentCode ?? ''));
 const url = 'https://' + ref + '.supabase.co';
 const options = { auth: { persistSession: false, autoRefreshToken: false } };
 const storageValues = new Map();
@@ -81,9 +81,9 @@ try {
   const event = { id: readingId, session_id: drive, event_type: 'vitals', sequence_number: 1, bpm: 76, spo2: 98, received_at: started };
   assert.deepEqual(ok(await write(owner, 'telemetry_events', event)), ['1']);
   assert.deepEqual(ok(await write(owner, 'telemetry_events', event)), ['1']);
-  for (let i = 0; i < 30 && (!events || !viewerEvents); i++) await new Promise(r => setTimeout(r, 250));
-  assert.equal(events, 1);
-  assert.equal(viewerEvents, 1);
+  for (let i = 0; i < 60 && (!events || !viewerEvents); i++) await new Promise(r => setTimeout(r, 250));
+  assert.equal(events, 1, 'Owner should receive one Realtime reading');
+  assert.equal(viewerEvents, 1, 'Viewer should receive one Realtime reading');
   assert.equal(foreign + anonymous, 0);
   marker('authorized live Realtime, no cross-driver or anonymous data, duplicate-safe replay');
 

@@ -1,15 +1,11 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { createClient } from '@supabase/supabase-js';
-import { telemetryAuth } from './telemetryAuth';
+import { telemetryAuth, telemetryProject } from './telemetryAuth';
 import { serializeCloudWrite } from './cloudWrites';
 import { TELEMETRY_HOLD_KEY } from '../buildProfile';
 import { getDatabase } from './database';
 
 const APPROVAL = 'secure_telemetry_enrolled_v1_approval';
-// Use the shared project with an independently provisioned telemetry session.
-const url = process.env.EXPO_PUBLIC_SUPABASE_URL;
-const key = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
-const configured = !!(url && /^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(url) && key?.startsWith('sb_publishable_'));
 const boundedFetch: typeof fetch = async (input, init) => {
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -36,7 +32,7 @@ function permissionCurrent(permission: { credential: Credential; epoch: number }
 }
 
 async function verifyOwner(token: string, driver: string): Promise<boolean> {
-  if (!configured) return false;
+  if (!telemetryProject) return false;
   if (!verification || verification.token !== token || verification.driver !== driver || verification.until <= Date.now()) {
     const pending = (async () => {
       const { data, error } = await operation(token).rpc('verify_secure_telemetry_v1', { driver });
@@ -50,7 +46,7 @@ async function verifyOwner(token: string, driver: string): Promise<boolean> {
 
 export async function secureApproval(profileId?: string) {
   const credential = telemetryAuth.cachedCredential();
-  if (!configured || blocked || !credential) return null;
+  if (!telemetryProject || blocked || !credential) return null;
   const epoch = generation;
   const current = { credential, epoch };
   const db = await getDatabase();
@@ -75,7 +71,7 @@ async function setHold(approval?: string) {
 }
 
 export async function approveSecureTelemetry(profileId: string) {
-  if (!configured) return false;
+  if (!telemetryProject) return false;
   const credential = telemetryAuth.cachedCredential();
   blocked = true;
   const request = ++generation;
@@ -104,8 +100,8 @@ export async function pauseSecureTelemetry() {
 
 type Row = Record<string, unknown>;
 function operation(token: string) {
-  if (!key || !url) throw Error('Telemetry configuration unavailable.');
-  return createClient(url, key, {
+  if (!telemetryProject) throw Error('Telemetry configuration unavailable.');
+  return createClient(telemetryProject.url, telemetryProject.key, {
     accessToken: async () => token,
     global: { fetch: boundedFetch },
   });

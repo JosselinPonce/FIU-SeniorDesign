@@ -484,8 +484,8 @@ export function SettingsView(props: {
               keyboardType="email-address" value={telemetryEmail} onChangeText={setTelemetryEmail} editable={!syncing} />
             <TextInput style={{ color: tokens.text, padding: 12 }} placeholder="Enrollment code"
               placeholderTextColor={tokens.textMuted} keyboardType="number-pad" secureTextEntry
-              maxLength={6} value={telemetryCode} onChangeText={setTelemetryCode} editable={!syncing} />
-            <Btn title="Enroll this phone" disabled={syncing || !telemetryEmail.trim() || telemetryCode.length !== 6 || d.hasActiveSession}
+              maxLength={10} value={telemetryCode} onChangeText={setTelemetryCode} editable={!syncing} />
+            <Btn title="Enroll this phone" disabled={syncing || !telemetryEmail.trim() || !/^\d{6,10}$/.test(telemetryCode) || d.hasActiveSession}
               onPress={() => void enrollTelemetry()} />
           </>}
           {syncMsg ? <Text style={st.note}>{syncMsg}</Text> : null}
