@@ -28,13 +28,15 @@ const sendAsk = createAskSensiClient({
 });
 
 const errors: Record<AskError, string> = {
-  auth: 'Your session expired. Sign in again to retry.',
+  auth: 'Ask Sensi could not verify your cloud session. Sign in again to retry.',
   consent: 'Enable Ask Sensi and approve the selected data before sending.',
   inactive: 'The request stopped when the app or account changed. Review your question before sending again.',
   offline: 'Could not reach Ask Sensi. Check your internet connection.',
   busy: 'Ask Sensi is already answering a question. Try again in a moment.',
   quota: 'Ask Sensi reached a usage limit. Try again later.',
   denied: 'This cloud account does not have access to Ask Sensi.',
+  configuration: 'This build is missing its Ask Sensi cloud configuration.',
+  timeout: 'Ask Sensi took too long to respond. Try again.',
   unavailable: 'Ask Sensi could not answer. Try again later or use the local drive summary and help.',
 };
 const starters: Record<AskTopic, string> = {

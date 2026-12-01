@@ -3,7 +3,7 @@ import { MAX_ASK_ANSWER, type AskRequest } from '../../supabase/functions/_share
 
 export type AskCredential = { userId: string; revision: number; token: string };
 export type AskAuthority = { credential: AskCredential | null; enabled: boolean; active: boolean; sharingApproved: boolean; safetySharingApproved?: boolean };
-export type AskError = 'auth' | 'consent' | 'inactive' | 'offline' | 'busy' | 'quota' | 'denied' | 'unavailable';
+export type AskError = 'auth' | 'consent' | 'inactive' | 'offline' | 'busy' | 'quota' | 'denied' | 'configuration' | 'timeout' | 'unavailable';
 export type AskResult = { ok: true; message: string; historySupported?: true } | { ok: false; error: AskError; retryAfterSeconds?: number };
 
 export function askSensiPreferenceKey(accountId: string, driverId: string): string {
@@ -37,7 +37,7 @@ export function createAskSensiClient(options: {
     if (signal.aborted || !initial.active) return { ok: false, error: 'inactive' };
     if (!initial.credential) return { ok: false, error: 'auth' };
     if (!initial.enabled || (request.context && !initial.sharingApproved) || (request.version === 3 && !initial.safetySharingApproved)) return { ok: false, error: 'consent' };
-    if (!endpoint || !options.publicKey) return { ok: false, error: 'unavailable' };
+    if (!endpoint || !options.publicKey) return { ok: false, error: 'configuration' };
     const identity = initial.credential;
     const current = () => {
       const now = authority();
@@ -61,6 +61,7 @@ export function createAskSensiClient(options: {
       if (!current()) return { ok: false, error: 'inactive' };
       if (response.status === 401) return { ok: false, error: 'auth' };
       if (response.status === 403) return { ok: false, error: 'denied' };
+      if (response.status === 408 || response.status === 504) return { ok: false, error: 'timeout' };
       const limited = response.status === 429;
       const delay = limited ? retryAfterSeconds(response.headers.get('Retry-After')) : undefined;
       const limitError = { ok: false, error: 'quota', ...(delay === undefined ? {} : { retryAfterSeconds: delay }) } as const;
@@ -86,7 +87,7 @@ export function createAskSensiClient(options: {
         ...(response.headers.get('X-Ask-Sensi-History') === '2' ? { historySupported: true as const } : {}) };
     } catch (error) {
       return { ok: false, error: signal.aborted || !current() ? 'inactive'
-        : abort.signal.aborted || error instanceof SyntaxError ? 'unavailable' : 'offline' };
+        : abort.signal.aborted ? 'timeout' : error instanceof SyntaxError ? 'unavailable' : 'offline' };
     } finally {
       clearTimeout(timer);
       signal.removeEventListener('abort', stop);

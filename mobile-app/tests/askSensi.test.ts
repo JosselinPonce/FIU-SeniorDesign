@@ -100,9 +100,14 @@ test('consent is account and driver scoped and the client never dispatches witho
   assert.equal(calls, 1);
 });
 
-test('client drops responses after account change and maps auth, quota, and offline without retrying', async () => {
+test('client classifies cloud errors without retrying and drops responses after account change', async () => {
   const current: AskAuthority = { credential: { userId: 'account-a', revision: 1, token: 'verified' }, active: true, enabled: true, sharingApproved: false };
-  for (const [status, expected] of [[401, 'auth'], [403, 'denied'], [429, 'quota'], [404, 'unavailable'], [0, 'offline']] as const) {
+  const missingConfig = createAskSensiClient({ url: '', publicKey: 'public', fetcher: async () => {
+    assert.fail('An invalid endpoint must not dispatch a request');
+  } });
+  assert.deepEqual(await missingConfig(help, () => current, new AbortController().signal),
+    { ok: false, error: 'configuration' });
+  for (const [status, expected] of [[401, 'auth'], [403, 'denied'], [429, 'quota'], [404, 'unavailable'], [503, 'unavailable'], [408, 'timeout'], [504, 'timeout'], [0, 'offline']] as const) {
     let calls = 0;
     const send = createAskSensiClient({ url: 'https://example.com', publicKey: 'public', fetcher: async () => {
       calls++; if (!status) throw new TypeError('offline'); return new Response('', { status });
