@@ -1,4 +1,4 @@
-import { telemetryAllowed } from './telemetryPolicy';
+import { telemetryAllowed, showcaseTelemetryDriver } from './telemetryPolicy';
 /**
  * Pushes locally recorded drives to Supabase.
  *
@@ -19,7 +19,7 @@ import { telemetryAllowed } from './telemetryPolicy';
 import { syncProfiles } from './profileSync';
 import { getDatabase } from './database';
 import { LiveUploader } from './liveSync';
-import { SECURE_TELEMETRY_RELEASE } from '../buildProfile';
+import { SECURE_TELEMETRY_RELEASE, SHOWCASE_DIRECT_TELEMETRY } from '../buildProfile';
 
 export type SyncResult = {
   profiles: number;
@@ -37,8 +37,9 @@ export type SyncResult = {
  * Only *finished* sessions: an active one is being streamed live already.
  */
 export async function syncToSupabase(profileId?: string): Promise<SyncResult> {
+  if (SHOWCASE_DIRECT_TELEMETRY) profileId ??= await showcaseTelemetryDriver();
   if (SECURE_TELEMETRY_RELEASE) profileId = (await (await import('./secureTelemetry')).secureApproval(profileId).catch(() => null))?.driver;
-  if ((SECURE_TELEMETRY_RELEASE && !profileId) || !await telemetryAllowed(profileId)) return { profiles: 0, sessions: 0, events: 0, errors: [] };
+  if (((SECURE_TELEMETRY_RELEASE || SHOWCASE_DIRECT_TELEMETRY) && !profileId) || !await telemetryAllowed(profileId)) return { profiles: 0, sessions: 0, events: 0, errors: [] };
   const db = await getDatabase();
   const pending = await db.getAllAsync<{ id: string; n: number }>(
     `SELECT s.id, (SELECT COUNT(*) FROM telemetry_events e

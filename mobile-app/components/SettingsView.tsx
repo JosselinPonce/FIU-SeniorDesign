@@ -1,5 +1,5 @@
-import { STANDALONE_DEMO, SECURE_TELEMETRY_RELEASE } from '../lib/buildProfile';
-import { resumeTelemetry, telemetryMode, type TelemetryMode } from '../lib/db/telemetryPolicy';
+import { STANDALONE_DEMO, SECURE_TELEMETRY_RELEASE, SHOWCASE_DIRECT_TELEMETRY } from '../lib/buildProfile';
+import { resumeTelemetry, setShowcaseTelemetryConsent, telemetryMode, type TelemetryMode } from '../lib/db/telemetryPolicy';
 import { VoiceCheckTesting } from './VoiceCheckTesting';
 import { SettingsGroup, SettingsRow } from './SettingsGroup';
 import { SimulationProgress } from './SimulationProgress';
@@ -109,9 +109,9 @@ export function SettingsView(props: {
   const [direct, setDirect] = useState(false);
   const [syncMsg, setSyncMsg] = useState('');
   const [syncing, setSyncing] = useState(false);
-  const [cloudMode, setCloudMode] = useState<TelemetryMode>(SECURE_TELEMETRY_RELEASE ? 'held' : STANDALONE_DEMO ? 'standalone' : 'available');
+  const [cloudMode, setCloudMode] = useState<TelemetryMode>(SECURE_TELEMETRY_RELEASE || SHOWCASE_DIRECT_TELEMETRY ? 'held' : STANDALONE_DEMO ? 'standalone' : 'available');
   useEffect(() => {
-    if ((STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE) || (page !== 'data' && page !== 'cloud_sync')) return;
+    if ((STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE && !SHOWCASE_DIRECT_TELEMETRY) || (page !== 'data' && page !== 'cloud_sync')) return;
     let current = true;
     let revision = 0;
     let unsubscribe: (() => void) | undefined;
@@ -264,7 +264,7 @@ export function SettingsView(props: {
         <Text localize={false} style={st.note}>{d.driver?.display_name}</Text>
         <Text style={st.note}>{d.driver?.emergency_phone ? `Emergency contact: ${d.driver.emergency_name || 'Saved contact'} · ${maskedContactPhone(d.driver.emergency_phone)}` : 'No emergency contact configured. Saved-contact phone handoff is unavailable.'}</Text>
         <Btn title="Edit Driver Profile" onPress={() => props.onEditProfile(page)} />
-        <InformationButton title="Profile storage" body={SECURE_TELEMETRY_RELEASE ? "Profiles are saved on this phone. Dashboard uploads require verified ownership." : STANDALONE_DEMO ? "Profiles and emergency contacts are saved on this phone. Cloud synchronization is unavailable in this demonstration." : "Profiles are saved on this phone. Cloud updates retry when online; emergency contacts stay on this phone."} />
+        <InformationButton title="Profile storage" body={SECURE_TELEMETRY_RELEASE ? "Profiles are saved on this phone. Dashboard uploads require verified ownership." : SHOWCASE_DIRECT_TELEMETRY ? "Only the approved synthetic profile can upload to the showcase dashboard." : STANDALONE_DEMO ? "Profiles and emergency contacts are saved on this phone. Cloud synchronization is unavailable in this demonstration." : "Profiles are saved on this phone. Cloud updates retry when online; emergency contacts stay on this phone."} />
         {d.hasActiveSession ? <Text style={st.note}>End and save the current drive before editing.</Text> : null}
       </Card>
       {d.driver && props.onDeleteDriver ? <Btn title="Delete Driver Profile" kind="danger"
@@ -437,7 +437,7 @@ export function SettingsView(props: {
       {page === 'what_to_save' ? <>
         <SettingsGroup>
           {MODES.map((m, index) => <SettingsRow key={m.key} divider={index > 0}
-            title={m.title} subtitle={STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE && m.key === 'full' ? 'Saves raw sensor waveforms on this phone only. Use only with the driver’s consent.' : m.body} selected={d.storageMode === m.key} disabled={d.hasActiveSession}
+            title={m.title} subtitle={STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE && !SHOWCASE_DIRECT_TELEMETRY && m.key === 'full' ? 'Saves raw sensor waveforms on this phone only. Use only with the driver’s consent.' : m.body} selected={d.storageMode === m.key} disabled={d.hasActiveSession}
             onPress={() => void d.setStorageMode(m.key)} />)}
         </SettingsGroup>
         {d.hasActiveSession ? <Text style={st.note}>Applies from the next drive.</Text> : null}
@@ -451,7 +451,19 @@ export function SettingsView(props: {
           <Btn title="Verify ownership and enable uploads" disabled={syncing || !d.driver?.id || d.hasActiveSession}
             onPress={() => void authorizeTelemetry()} />
           {syncMsg ? <Text style={st.note}>{syncMsg}</Text> : null}
-        </> : cloudMode === 'held' ? <Btn title="Resume cloud synchronization" onPress={() => Alert.alert(
+        </> : SHOWCASE_DIRECT_TELEMETRY ? <Btn title="Enable showcase uploads" disabled={syncing || !d.driver?.id || d.hasActiveSession}
+          onPress={() => {
+            const driver = d.driver;
+            if (!driver) return;
+            Alert.alert('Enable uploads for this synthetic driver?',
+              'Use a new synthetic profile only. This shares that profile’s live readings, saved drives, and stored waveforms with the team dashboard.',
+              [{ text: 'Cancel', style: 'cancel' }, { text: 'Enable showcase uploads', onPress: () => {
+                void setShowcaseTelemetryConsent(driver.id).then(enabled => {
+                  if (enabled) setCloudMode('available');
+                  else Alert.alert('Could not resume cloud synchronization.');
+                }).catch(() => Alert.alert('Could not resume cloud synchronization.'));
+              } }]);
+          }} /> : cloudMode === 'held' ? <Btn title="Resume cloud synchronization" onPress={() => Alert.alert(
           'Resume cloud synchronization?', 'Waiting uploads and removals may be sent to the cloud after you resume.',
           [{ text: 'Cancel', style: 'cancel' }, { text: 'Resume', onPress: () => {
             void resumeTelemetry().then(resumed => { if (resumed) setCloudMode('available'); })
@@ -459,6 +471,10 @@ export function SettingsView(props: {
           } }])} /> : null}
       </> : <>
         <SettingsGroup>
+          {SHOWCASE_DIRECT_TELEMETRY ? <SettingsRow title="Pause cloud synchronization" onPress={() => {
+            void setShowcaseTelemetryConsent().then(() => setCloudMode('held'))
+              .catch(() => setSyncMsg('Could not pause cloud synchronization.'));
+          }} /> : null}
           {SECURE_TELEMETRY_RELEASE ? <SettingsRow title="Pause cloud synchronization" onPress={() => {
             void import('../lib/db/secureTelemetry').then(module => module.pauseSecureTelemetry()).then(() => setCloudMode('held'))
               .catch(() => setSyncMsg('Could not pause cloud synchronization.'));

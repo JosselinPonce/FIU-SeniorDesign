@@ -1,4 +1,4 @@
-import { STANDALONE_DEMO } from '../lib/buildProfile';
+import { STANDALONE_DEMO, SHOWCASE_DIRECT_TELEMETRY } from '../lib/buildProfile';
 import { ScreenHeader, ScreenHeading } from './ScreenHeader';
 import { LocalizedAlert as Alert, LocalizedPressable as Pressable, LocalizedText as Text } from '../lib/i18n/native';
 import { useTheme } from '../lib/theme/ThemeProvider';
@@ -203,11 +203,13 @@ function Detail(props: { session: SessionSummary; onBack: () => void }) {
         <Btn
           title="Delete this drive"
           kind="danger"
-          onPress={() =>
-            Alert.alert('Delete this drive?', STANDALONE_DEMO ? 'This permanently deletes the drive from this phone only. Cloud records are kept.' : 'Removes its readings, alerts and waveform on this phone and on the dashboard. It cannot be undone.', [
+          onPress={async () => {
+            const cloudAllowed = SHOWCASE_DIRECT_TELEMETRY && await (await import('../lib/db/telemetryPolicy')).telemetryAllowed(s.profile_id);
+            const localOnly = STANDALONE_DEMO && !cloudAllowed;
+            Alert.alert('Delete this drive?', localOnly ? 'This permanently deletes the drive from this phone only. Cloud records are kept.' : 'Removes its readings, alerts and waveform on this phone and on the dashboard. It cannot be undone.', [
               { text: 'Cancel', style: 'cancel' },
               {
-                text: STANDALONE_DEMO ? 'Delete from this phone' : 'Delete everywhere',
+                text: localOnly ? 'Delete from this phone' : 'Delete everywhere',
                 style: 'destructive',
                 onPress: async () => {
                   try {
@@ -217,8 +219,8 @@ function Detail(props: { session: SessionSummary; onBack: () => void }) {
                   } catch { Alert.alert('Could not delete this drive.'); }
                 },
               },
-            ])
-          }
+            ]);
+          }}
         />
       ) : null}
     </ScrollView></View>

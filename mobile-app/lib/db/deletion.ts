@@ -1,5 +1,5 @@
-import { STANDALONE_DEMO, SECURE_TELEMETRY_RELEASE } from '../buildProfile';
-import { telemetryAllowed } from './telemetryPolicy';
+import { STANDALONE_DEMO, SECURE_TELEMETRY_RELEASE, SHOWCASE_DIRECT_TELEMETRY } from '../buildProfile';
+import { isTelemetryUuid, telemetryAllowed } from './telemetryPolicy';
 /**
  * Deleting data -- on this phone AND in Supabase.
  *
@@ -30,22 +30,45 @@ import { driverIntroKey } from '../onboarding/driverProgress';
 import { profileSyncKey } from './profileEditing';
 import { ARCHIVE_BUCKET } from './liveSync';
 
-type Pending = { table: 'driver_profiles' | 'drive_sessions'; id: string; files: string[] };
+type Pending = { table: 'driver_profiles' | 'drive_sessions'; id: string; files: string[]; driver?: string };
+const legacyQueueKey = 'pending_deletes';
+const showcaseQueueKey = 'showcase_pending_drive_deletes';
 
-async function readQueue(): Promise<Pending[]> {
-  const v = JSON.parse((await getSetting('pending_deletes')) ?? '[]');
+async function readQueue(key = legacyQueueKey): Promise<Pending[]> {
+  const v = JSON.parse((await getSetting(key)) ?? '[]');
   if (!Array.isArray(v)) throw new Error('Pending deletion queue is unavailable.');
   return v;
 }
 
-async function writeQueue(q: Pending[]) {
-  await setSetting('pending_deletes', JSON.stringify(q));
+async function writeQueue(q: Pending[], key = legacyQueueKey) {
+  await setSetting(key, JSON.stringify(q));
+}
+
+async function deleteShowcaseDrive(p: Pending): Promise<boolean> {
+  if (p.table !== 'drive_sessions' || !isTelemetryUuid(p.id) || !isTelemetryUuid(p.driver) ||
+      !await telemetryAllowed(p.driver)) return false;
+  const path = archivePath(p.id);
+  const drive = () => supabase.from('drive_sessions');
+  const { data, error } = await drive().select('id,session_archives(storage_path)')
+    .eq('id', p.id).eq('profile_id', p.driver).maybeSingle();
+  if (error) return false;
+  if (!data) return true; // No matching cloud row. Never touch Storage without a confirmed parent.
+  const related = data.session_archives;
+  const archives: { storage_path: string }[] = Array.isArray(related) ? related : related ? [related] : [];
+  if (archives.some(item => item.storage_path !== path)) return false;
+  if (archives.length || (Array.isArray(p.files) && p.files.includes(path))) {
+    const removed = await supabase.storage.from(ARCHIVE_BUCKET).remove([path]);
+    if (removed.error) return false;
+  }
+  const removed = await drive().delete().eq('id', p.id).eq('profile_id', p.driver);
+  return !removed.error;
 }
 
 /** One cloud deletion. Returns true when the server confirmed it. */
 async function cloudDelete(p: Pending): Promise<boolean> {
   if (SECURE_TELEMETRY_RELEASE || !await telemetryAllowed()) return false;
   try {
+    if (SHOWCASE_DIRECT_TELEMETRY) return await deleteShowcaseDrive(p);
     const files = new Set(p.files);
     if (p.table === 'driver_profiles') {
       const result = await supabase.from('drive_sessions').select('id,session_archives(storage_path)').eq('profile_id', p.id);
@@ -67,10 +90,10 @@ async function cloudDelete(p: Pending): Promise<boolean> {
   }
 }
 
-async function settle(p: Pending): Promise<'cloud' | 'queued' | 'local'> {
+async function settle(p: Pending, key = legacyQueueKey): Promise<'cloud' | 'queued' | 'local'> {
   try {
     if (!await cloudDelete(p)) return 'queued';
-    await writeQueue((await readQueue()).filter(item => item.table !== p.table || item.id !== p.id));
+    await writeQueue((await readQueue(key)).filter(item => item.table !== p.table || item.id !== p.id || item.driver !== p.driver), key);
     return 'cloud';
   } catch { return 'queued'; }
 }
@@ -78,16 +101,17 @@ async function settle(p: Pending): Promise<'cloud' | 'queued' | 'local'> {
 export function processPendingDeletes(): Promise<number> {
   return serializeCloudWrite(async () => {
     if (SECURE_TELEMETRY_RELEASE || !await telemetryAllowed()) return 0;
-    const queue = await readQueue();
+    const key = SHOWCASE_DIRECT_TELEMETRY ? showcaseQueueKey : legacyQueueKey;
+    const queue = await readQueue(key);
     const left: Pending[] = [];
     for (const item of queue) if (!await cloudDelete(item)) left.push(item);
-    if (queue.length) await writeQueue(left);
+    if (queue.length) await writeQueue(left, key);
     return queue.length - left.length;
   });
 }
 
 export async function pendingDeleteCount(): Promise<number> {
-  return (await readQueue()).length;
+  return (await readQueue(SHOWCASE_DIRECT_TELEMETRY ? showcaseQueueKey : legacyQueueKey)).length;
 }
 
 const archivePath = (sessionId: string) => `${sessionId}.ppga`;
@@ -130,22 +154,27 @@ export function deleteDriverEverywhere(profileId: string, onLocalDeleted?: () =>
 export function deleteDriveEverywhere(sessionId: string, profileId: string): Promise<'cloud' | 'queued' | 'local'> {
   return serializeCloudWrite(async () => {
     const db = await getDatabase();
-    const queue = (STANDALONE_DEMO || SECURE_TELEMETRY_RELEASE) ? null : await readQueue();
+    const key = SHOWCASE_DIRECT_TELEMETRY ? showcaseQueueKey : legacyQueueKey;
+    const cloud = SHOWCASE_DIRECT_TELEMETRY
+      ? isTelemetryUuid(sessionId) && isTelemetryUuid(profileId) && await telemetryAllowed(profileId)
+      : !STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE;
+    const queue = cloud ? await readQueue(key) : null;
     let item!: Pending;
     await db.withExclusiveTransactionAsync(async tx => {
       const session = await tx.getFirstAsync<{ status: string; storage_mode: string }>(
         'SELECT status, storage_mode FROM drive_sessions WHERE id = ? AND profile_id = ?', [sessionId, profileId]);
       if (!session || session.status === 'active') throw new Error('This drive is unavailable for the selected driver.');
-      item = { table: 'drive_sessions', id: sessionId, files: session.storage_mode === 'full' ? [archivePath(sessionId)] : [] };
+      item = { table: 'drive_sessions', id: sessionId, files: session.storage_mode === 'full' ? [archivePath(sessionId)] : [],
+        ...(SHOWCASE_DIRECT_TELEMETRY ? { driver: profileId } : {}) };
       await tx.runAsync('DELETE FROM telemetry_events WHERE session_id = ?', [sessionId]);
       await tx.runAsync('DELETE FROM drive_alerts WHERE session_id = ?', [sessionId]);
       await tx.runAsync('DELETE FROM session_archives WHERE session_id = ?', [sessionId]);
       await tx.runAsync('DELETE FROM drive_demo_events WHERE session_id = ?', [sessionId]);
       await tx.runAsync('DELETE FROM drive_sessions WHERE id = ? AND profile_id = ?', [sessionId, profileId]);
-      if (queue) await tx.runAsync("INSERT INTO app_settings(key,value) VALUES ('pending_deletes', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [JSON.stringify([...queue, item])]);
+      if (queue) await tx.runAsync("INSERT INTO app_settings(key,value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [key, JSON.stringify([...queue, item])]);
     });
-    return (STANDALONE_DEMO || SECURE_TELEMETRY_RELEASE) ? 'local' : settle(item);
+    return cloud ? settle(item, key) : 'local';
   });
 }
 

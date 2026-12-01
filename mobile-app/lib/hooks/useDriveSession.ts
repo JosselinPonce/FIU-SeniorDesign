@@ -1,4 +1,4 @@
-import { STANDALONE_DEMO, SECURE_TELEMETRY_RELEASE } from '../buildProfile';
+import { STANDALONE_DEMO, SECURE_TELEMETRY_RELEASE, SHOWCASE_DIRECT_TELEMETRY } from '../buildProfile';
 import { VOICECHECK_BASIC_OFFLINE } from '../voice/basicOfflineAcknowledgment';
 import type { AnswerScope } from '../voice/voiceCheck';
 import { SENSI_MODE } from '../assistant/mode';
@@ -554,7 +554,7 @@ export function useDriveSession() {
               dispatch({ type: 'rollover', session: next });
               void (async () => {
                 if (old.storage_mode === 'full') await foldSession(old.id, 'smart-wheel-app').catch(() => null);
-                if (SECURE_TELEMETRY_RELEASE) void live.finish(old.id);
+                if (SECURE_TELEMETRY_RELEASE || SHOWCASE_DIRECT_TELEMETRY) void live.finish(old.id);
                 else await live.finish(old.id);
               })();
               live.follow(next.id);
@@ -615,9 +615,9 @@ export function useDriveSession() {
   useEffect(() => {
     void (async () => {
       // Sessions a crash left open: close them locally, then publish that.
-      if (!STANDALONE_DEMO) void processPendingDeletes().then(() => syncProfiles()).catch(() => undefined);
+      if (!STANDALONE_DEMO || SHOWCASE_DIRECT_TELEMETRY) void processPendingDeletes().then(() => syncProfiles()).catch(() => undefined);
       const closed = await repo.recoverInterruptedSessions();
-      if (closed && !STANDALONE_DEMO) void syncToSupabase().catch(() => undefined);
+      if (closed && (!STANDALONE_DEMO || SHOWCASE_DIRECT_TELEMETRY)) void syncToSupabase().catch(() => undefined);
       // Voices picked in Settings.
       for (const lang of ['en', 'es'] as const) setPreferredVoice(lang, await repo.getSetting(`voice:${lang}`));
     })();
@@ -723,7 +723,7 @@ export function useDriveSession() {
         dispatch({ type: 'baseline', baseline: context.baseline, trend: context.trend });
       },
     });
-    if (!STANDALONE_DEMO || SECURE_TELEMETRY_RELEASE) void syncProfiles().catch(() => undefined);
+    if (!STANDALONE_DEMO || SECURE_TELEMETRY_RELEASE || SHOWCASE_DIRECT_TELEMETRY) void syncProfiles().catch(() => undefined);
   }, [safety]);
 
   const closeProfileEdit = useCallback(() => { profileEdit.current = null; }, []);
@@ -735,9 +735,10 @@ export function useDriveSession() {
     finally { closeProfileEdit(); }
   }, [beginProfileEdit, saveProfileEdit, closeProfileEdit, state.safety.check, state.safety.demo]);
   useEffect(() => {
-    if (STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE) return;
+    if (STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE && !SHOWCASE_DIRECT_TELEMETRY) return;
     const timer = setInterval(() => {
-      const retry = SECURE_TELEMETRY_RELEASE ? syncToSupabase() : processPendingDeletes().then(() => syncProfiles());
+      const retry = SECURE_TELEMETRY_RELEASE ? syncToSupabase()
+        : processPendingDeletes().then(() => SHOWCASE_DIRECT_TELEMETRY ? syncToSupabase() : syncProfiles());
       void retry.catch(() => undefined);
     }, 60_000);
     return () => clearInterval(timer);
@@ -794,7 +795,7 @@ export function useDriveSession() {
           dispatch({ type: 'fold', fold: { state: 'failed', error: e instanceof Error ? e.message : String(e) } });
         }
       }
-      if (SECURE_TELEMETRY_RELEASE) void live.finish(ended.id);
+      if (SECURE_TELEMETRY_RELEASE || SHOWCASE_DIRECT_TELEMETRY) void live.finish(ended.id);
       else await live.finish(ended.id);
       if (state.driver) {
         // This drive now counts toward the baseline and the weekly trend. An

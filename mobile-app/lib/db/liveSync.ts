@@ -1,4 +1,4 @@
-import { STANDALONE_DEMO, SECURE_TELEMETRY_RELEASE } from '../buildProfile';
+import { STANDALONE_DEMO, SECURE_TELEMETRY_RELEASE, SHOWCASE_DIRECT_TELEMETRY } from '../buildProfile';
 import { telemetryAllowed } from './telemetryPolicy';
 import { serializeCloudWrite } from './cloudWrites';
 /**
@@ -75,7 +75,7 @@ export class LiveUploader {
 
   /** Begins streaming a session. Safe to call again for a new session. */
   follow(sessionId: string) {
-    if (STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE) return;
+    if (STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE && !SHOWCASE_DIRECT_TELEMETRY) return;
     this.sessionId = sessionId;
     this.status.pushed = 0;
     this.status.archive = 'none';
@@ -86,7 +86,7 @@ export class LiveUploader {
   /** Final flush for a session that just ended: end time, remaining rows,
    *  alerts, and the folded archive if there is one. */
   async finish(sessionId: string): Promise<void> {
-    if (STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE) return;
+    if (STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE && !SHOWCASE_DIRECT_TELEMETRY) return;
     if (this.sessionId === sessionId) this.sessionId = null;
     if (!this.sessionId && this.timer) {
       clearInterval(this.timer);
@@ -148,7 +148,7 @@ export class LiveUploader {
   }
 
   private async push(sessionId: string, final: boolean): Promise<void> {
-    if (STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE) return;
+    if (STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE && !SHOWCASE_DIRECT_TELEMETRY) return;
     try {
       const db = await getDatabase();
       const session = await db.getFirstAsync<DriveSession>('SELECT * FROM drive_sessions WHERE id = ?', [sessionId]);

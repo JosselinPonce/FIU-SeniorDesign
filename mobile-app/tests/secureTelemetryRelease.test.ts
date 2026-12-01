@@ -231,58 +231,77 @@ test('staged PostgreSQL allows owner streaming, withholds other drivers and pres
   } finally { await pg.close(); }
 });
 
-test('secure live uploader sequences parent writes, defers failed waveform, and acknowledges confirmed retry', async () => {
-  const calls: string[] = [];
-  const status = new Map<string, string>();
-  let finished = false;
-  let archiveFailure = true;
-  const sqlite = {
-    getFirstAsync: async (sql: string) => sql.includes('drive_sessions')
-      ? { id: drive, profile_id: driver, status: finished ? 'completed' : 'active', started_at: '2026-01-01', storage_mode: 'full' }
-      : { id: driver },
-    getAllAsync: async (sql: string) => sql.includes('telemetry_events') && !status.has('telemetry_events')
-      ? [{ id: 'reading', bpm: 75, session_id: drive }] : [],
-    runAsync: async (sql: string) => {
-      const name = /^UPDATE (\w+)/.exec(sql)?.[1];
-      assert.ok(name);
-      status.set(name, 'synced');
-    },
-  };
-  const { LiveUploader } = load('lib/db/liveSync.ts', {
-    '../buildProfile': setting,
-    './telemetryPolicy': { telemetryAllowed: async (profileId: string) => profileId === driver },
-    './secureTelemetry': {
-      writeSecureTelemetry: async (_: string, table: string) => { calls.push(table); return null; },
-      uploadSecureArchive: async () => { calls.push('storage'); return archiveFailure ? { message: 'offline' } : null; },
-    },
-    './cloudWrites': { serializeCloudWrite: (fn: () => unknown) => fn() },
-    '../supabase': { supabase: { from: never, storage: never } },
-    './database': { getDatabase: async () => sqlite },
-    './profileEditing': { cloudProfile: (p: unknown) => p },
-    './repositories': {},
-    '../archive/archiveStore': {
-      archiveInfo: async () => ({ sha256: 'a'.repeat(64), sync_status: status.get('session_archives') ?? 'local' }),
-      archiveBytes: async () => new Uint8Array([1, 2, 3]),
-    },
+for (const secure of [true, false]) {
+  test(`${secure ? 'secure' : 'direct showcase'} live uploader sequences parent writes, defers failed waveform, and acknowledges confirmed retry`, async () => {
+    const calls: string[] = [];
+    const status = new Map<string, string>();
+    let finished = false;
+    let archiveFailure = true;
+    const sqlite = {
+      getFirstAsync: async (sql: string) => sql.includes('drive_sessions')
+        ? { id: drive, profile_id: driver, status: finished ? 'completed' : 'active', started_at: '2026-01-01', storage_mode: 'full' }
+        : { id: driver },
+      getAllAsync: async (sql: string) => sql.includes('telemetry_events') && !status.has('telemetry_events')
+        ? [{ id: 'reading', bpm: 75, session_id: drive }] : [],
+      runAsync: async (sql: string) => {
+        const name = /^UPDATE (\w+)/.exec(sql)?.[1];
+        assert.ok(name);
+        status.set(name, 'synced');
+      },
+    };
+    const { LiveUploader } = load('lib/db/liveSync.ts', {
+      '../buildProfile': { ...setting, SECURE_TELEMETRY_RELEASE: secure, SHOWCASE_DIRECT_TELEMETRY: !secure },
+      './telemetryPolicy': { telemetryAllowed: async (profileId: string) => profileId === driver },
+      './secureTelemetry': {
+        writeSecureTelemetry: async (_: string, table: string) => { calls.push(table); return null; },
+        uploadSecureArchive: async () => { calls.push('storage'); return archiveFailure ? { message: 'offline' } : null; },
+      },
+      './cloudWrites': { serializeCloudWrite: (fn: () => unknown) => fn() },
+      '../supabase': { supabase: secure ? { from: never, storage: never } : {
+        from: (table: string) => ({ upsert: async (body: Record<string, unknown>) => {
+          calls.push(table);
+          if (table === 'session_archives') {
+            assert.equal(body.storage_path, drive + '.ppga');
+            assert.equal(body.format, 'PPGA');
+            assert.equal(body.sha256, 'a'.repeat(64));
+          }
+          return { error: null };
+        } }),
+        storage: { from: (bucket: string) => ({ upload: async (path: string, bytes: ArrayBuffer) => {
+          assert.equal(bucket, 'session-archives');
+          assert.equal(path, drive + '.ppga');
+          assert.deepEqual(Array.from(new Uint8Array(bytes)), [1, 2, 3]);
+          calls.push('storage');
+          return { error: archiveFailure ? { message: 'offline' } : null };
+        } }) },
+      } },
+      './database': { getDatabase: async () => sqlite },
+      './profileEditing': { cloudProfile: (p: unknown) => p },
+      './repositories': {},
+      '../archive/archiveStore': {
+        archiveInfo: async () => ({ sha256: 'a'.repeat(64), sync_status: status.get('session_archives') ?? 'local' }),
+        archiveBytes: async () => new Uint8Array([1, 2, 3]),
+      },
+    });
+    const uploader = new LiveUploader(() => 'streaming');
+    try {
+      uploader.follow(drive);
+      await uploader.running;
+      assert.deepEqual(calls, ['driver_profiles', 'drive_sessions', 'telemetry_events']);
+      finished = true;
+      await uploader.finish(drive);
+      assert.equal(uploader.status.archive, 'failed');
+      assert.equal(status.has('drive_sessions'), false);
+      assert.equal(status.has('session_archives'), false);
+      archiveFailure = false;
+      await uploader.finish(drive);
+      assert.deepEqual(calls.slice(-4), ['driver_profiles', 'drive_sessions', 'storage', 'session_archives']);
+      assert.equal(status.get('session_archives'), 'synced');
+      assert.equal(status.get('drive_sessions'), 'synced');
+      assert.equal(calls.filter(x => x === 'telemetry_events').length, 1);
+    } finally { uploader.stop(); }
   });
-  const uploader = new LiveUploader(() => 'streaming');
-  try {
-    uploader.follow(drive);
-    await uploader.running;
-    assert.deepEqual(calls, ['driver_profiles', 'drive_sessions', 'telemetry_events']);
-    finished = true;
-    await uploader.finish(drive);
-    assert.equal(uploader.status.archive, 'failed');
-    assert.equal(status.has('drive_sessions'), false);
-    assert.equal(status.has('session_archives'), false);
-    archiveFailure = false;
-    await uploader.finish(drive);
-    assert.deepEqual(calls.slice(-4), ['driver_profiles', 'drive_sessions', 'storage', 'session_archives']);
-    assert.equal(status.get('session_archives'), 'synced');
-    assert.equal(status.get('drive_sessions'), 'synced');
-    assert.equal(calls.filter(x => x === 'telemetry_events').length, 1);
-  } finally { uploader.stop(); }
-});
+}
 
 test('secure release never processes an existing cloud deletion queue even after authorization', async () => {
   const deletion = load('lib/db/deletion.ts', {

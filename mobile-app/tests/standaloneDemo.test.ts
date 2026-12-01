@@ -114,3 +114,102 @@ test('local drive deletion leaves existing cloud deletion entries and other sync
   assert.deepEqual([...drives], [['keep-synced', 'synced'], ['keep-local', 'local']]);
   assert.equal(settings.get('pending_deletes'), existingQueue);
 });
+
+test('showcase requires driver consent and only processes scoped single-drive cloud deletions', async () => {
+  const driver = '10000000-0000-4000-8000-000000000001';
+  const other = '10000000-0000-4000-8000-000000000002';
+  const session = '20000000-0000-4000-8000-000000000001';
+  const path = session + '.ppga';
+  const queueKey = 'showcase_pending_drive_deletes';
+  const legacy = JSON.stringify([{ table: 'driver_profiles', id: driver, files: [path] }]);
+  const settings = new Map([['pending_deletes', legacy]]);
+  let approved: string | undefined;
+  const db = {
+    getFirstAsync: async (sql: string, params: string[]) => {
+      if (sql.includes('JOIN driver_profiles')) return approved ? { value: approved } : null;
+      if (sql.startsWith('SELECT status')) {
+        assert.deepEqual(params, [session, driver]);
+        return { status: 'ended', storage_mode: 'full' };
+      }
+      return null;
+    },
+    runAsync: async (sql: string, args: string[]) => {
+      if (sql.startsWith('INSERT OR REPLACE')) {
+        approved = args[1];
+        return { changes: 1 };
+      }
+      if (sql.startsWith('DELETE FROM app_settings WHERE key =')) approved = undefined;
+      if (sql.includes('INSERT INTO app_settings')) settings.set(args[0], args[1]);
+      return { changes: 1 };
+    },
+    withExclusiveTransactionAsync: async (callback: (tx: unknown) => Promise<void>) => callback(db),
+  };
+  const build = { ...profile, SHOWCASE_DIRECT_TELEMETRY: true };
+  const serializer = { serializeCloudWrite: (fn: () => unknown) => fn() };
+  const telemetry = load('telemetryPolicy.ts', {
+    '../buildProfile': build, './database': { getDatabase: async () => db }, './cloudWrites': serializer,
+  });
+  const network: unknown[] = [];
+  let driveFound = true;
+  let storedPath = path;
+  let storageError = true;
+  const supabase = {
+    from(table: string) {
+      assert.equal(table, 'drive_sessions');
+      function request(operation: string) {
+        const filters: unknown[] = [];
+        const query = {
+          eq(field: string, value: string) { filters.push([field, value]); return query; },
+          async maybeSingle() {
+            network.push([operation, ...filters]);
+            return { data: driveFound ? { id: session, session_archives: { storage_path: storedPath } } : null };
+          },
+          then(resolve: (value: { error: null }) => void) {
+            network.push([operation, ...filters]);
+            resolve({ error: null });
+          },
+        };
+        return query;
+      }
+      return { select: () => request('select'), delete: () => request('delete') };
+    },
+    storage: { from(bucket: string) {
+      assert.equal(bucket, 'session-archives');
+      return { async remove(paths: string[]) { network.push(['remove', ...paths]); return { error: storageError }; } };
+    } },
+  };
+  const deletion = load('deletion.ts', {
+    '../buildProfile': build, './telemetryPolicy': telemetry, './database': { getDatabase: async () => db },
+    '../supabase': { supabase }, './cloudWrites': serializer, './liveSync': { ARCHIVE_BUCKET: 'session-archives' },
+    './repositories': { getSetting: async (key: string) => settings.get(key), setSetting: async (key: string, value: string) => settings.set(key, value) },
+    '../onboarding/driverProgress': {}, './profileEditing': {},
+  });
+  const fetch = telemetry.guardTelemetryFetch(async () => new Response());
+  await assert.rejects(fetch('https://example.invalid'), /synchronization is disabled/);
+  assert.equal(await telemetry.setShowcaseTelemetryConsent(driver), true);
+  assert.equal(await telemetry.telemetryMode(other), 'held');
+  assert.equal(await telemetry.telemetryMode(driver), 'available');
+  assert.equal((await fetch('https://example.invalid')).status, 200);
+  assert.equal(await deletion.deleteDriveEverywhere(session, driver), 'queued');
+  const scope = [['id', session], ['profile_id', driver]];
+  assert.deepEqual(network.splice(0), [['select', ...scope], ['remove', path]]);
+  const scoped = JSON.parse(settings.get(queueKey)!)[0];
+  assert.equal(scoped.driver, driver);
+  assert.equal(settings.get('pending_deletes'), legacy);
+  storageError = false;
+  storedPath = 'someone-elses.ppga';
+  assert.equal(await deletion.processPendingDeletes(), 0);
+  assert.deepEqual(network.splice(0), [['select', ...scope]]);
+  storedPath = path;
+  settings.set(queueKey, JSON.stringify([{ ...scoped, files: ['someone-elses.ppga', path] },
+    { ...scoped, table: 'driver_profiles' }, { ...scoped, driver: other }, { ...scoped, driver: undefined }]));
+  assert.equal(await deletion.processPendingDeletes(), 1);
+  assert.deepEqual(network.splice(0), [['select', ...scope], ['remove', path], ['delete', ...scope]]);
+  assert.equal(JSON.parse(settings.get(queueKey)!).length, 3);
+  driveFound = false;
+  settings.set(queueKey, JSON.stringify([scoped]));
+  assert.equal(await deletion.processPendingDeletes(), 1);
+  assert.deepEqual(network.splice(0), [['select', ...scope]]);
+  await telemetry.setShowcaseTelemetryConsent();
+  await assert.rejects(fetch('https://example.invalid'), /synchronization is disabled/);
+});
