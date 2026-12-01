@@ -27,6 +27,7 @@ CREATE FUNCTION secure_telemetry_private.owns(driver uuid)
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
   SELECT EXISTS (SELECT 1 FROM secure_telemetry_private.owners o
     WHERE o.driver = $1 AND o.account = auth.uid()
+      AND auth.jwt() -> 'app_metadata' -> 'telemetry_enrolled' = 'true'::jsonb
       AND NOT coalesce((auth.jwt() ->> 'is_anonymous')::boolean, false));
 $$;
 REVOKE ALL ON FUNCTION secure_telemetry_private.owns(uuid) FROM PUBLIC, anon;

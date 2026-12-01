@@ -4,18 +4,24 @@ import { createClient } from '@supabase/supabase-js';
 
 const { TELEMETRY_STAGING_REF: ref, TELEMETRY_STAGING_PUBLISHABLE_KEY: key,
   TELEMETRY_STAGING_OWNER_EMAIL: ownerEmail, TELEMETRY_STAGING_OTHER_EMAIL: otherEmail,
-  TELEMETRY_STAGING_TEST_PASSWORD: password, TELEMETRY_STAGING_TEST_DRIVER: driver,
+  TELEMETRY_STAGING_ENROLLMENT_CODE: enrollmentCode, TELEMETRY_STAGING_TEST_PASSWORD: password,
+  TELEMETRY_STAGING_VIEWER_EMAIL: viewerEmail, TELEMETRY_STAGING_TEST_DRIVER: driver,
 } = process.env;
 assert.match(ref ?? '', /^[a-z0-9]{20}$/);
 assert.notEqual(ref, 'zikvdzzxdmusnmpljxsh', 'Production is forbidden');
 assert.match(key ?? '', /^sb_publishable_/);
-assert.ok(ownerEmail?.endsWith('@example.net') && otherEmail?.endsWith('@example.net') && password && driver);
+assert.ok(ownerEmail?.endsWith('@example.net') && otherEmail?.endsWith('@example.net') && viewerEmail?.endsWith('@example.net') && password && driver && /^\d{6}$/.test(enrollmentCode ?? ''));
 const url = 'https://' + ref + '.supabase.co';
 const options = { auth: { persistSession: false, autoRefreshToken: false } };
-const owner = createClient(url, key, options);
+const storageValues = new Map();
+const ownerOptions = { auth: { ...options.auth, persistSession: true, storageKey: 'staging-telemetry-test',
+  storage: { getItem: key => storageValues.get(key) ?? null, setItem: (key, value) => storageValues.set(key, value), removeItem: key => storageValues.delete(key) },
+} };
+let owner = createClient(url, key, ownerOptions);
 const other = createClient(url, key, options);
 const anon = createClient(url, key, options);
-const ok = ({ data, error }) => { assert.equal(error?.message, undefined); return data; };
+const viewer = createClient(url, key, options);
+const ok = ({ data, error }) => { assert.ok(!error, 'Hosted test request rejected'); return data; };
 const deny = ({ error }) => assert.ok(error, 'Expected server rejection');
 const drive = randomUUID();
 const readingId = randomUUID();
@@ -24,10 +30,17 @@ const write = (api, target, row, revision = null) =>
 const marker = name => console.log('PASS', name);
 
 try {
-  const auth = ok(await owner.auth.signInWithPassword({ email: ownerEmail, password }));
+  const enrollment = { email: ownerEmail, token: enrollmentCode, type: 'email' };
+  const auth = ok(await owner.auth.verifyOtp(enrollment));
+  assert.equal(auth.user.app_metadata.telemetry_enrolled, true);
+  deny(await anon.auth.verifyOtp(enrollment));
+  owner = createClient(url, key, ownerOptions);
+  assert.equal(ok(await owner.auth.getSession()).session.user.id, auth.user.id);
+  ok(await viewer.auth.signInWithPassword({ email: viewerEmail, password }));
   ok(await other.auth.signInWithPassword({ email: otherEmail, password }));
   assert.equal(ok(await owner.rpc('verify_secure_telemetry_v1', { driver })), true);
   assert.equal(ok(await other.rpc('verify_secure_telemetry_v1', { driver })), false);
+  assert.equal(ok(await viewer.rpc('verify_secure_telemetry_v1', { driver })), false);
   deny(await anon.rpc('verify_secure_telemetry_v1', { driver }));
   const invalid = createClient(url, key, { accessToken: async () => auth.session.access_token.slice(0,-5) + 'wrong' });
   deny(await invalid.rpc('verify_secure_telemetry_v1', { driver }));
@@ -56,8 +69,9 @@ try {
       });
     });
   }
-  let foreign = 0, anonymous = 0, events = 0;
+  let foreign = 0, anonymous = 0, events = 0, viewerEvents = 0;
   await subscribe(owner, 'synthetic-owner-' + drive, () => { events++; });
+  await subscribe(viewer, 'synthetic-viewer-' + drive, () => { viewerEvents++; });
   await subscribe(other, 'synthetic-other-' + drive, () => { foreign++; });
   try { await subscribe(anon, 'synthetic-anon-' + drive, () => { anonymous++; }); }
   catch { /* Server-side subscription rejection also denies delivery. */ }
@@ -67,8 +81,9 @@ try {
   const event = { id: readingId, session_id: drive, event_type: 'vitals', sequence_number: 1, bpm: 76, spo2: 98, received_at: started };
   assert.deepEqual(ok(await write(owner, 'telemetry_events', event)), ['1']);
   assert.deepEqual(ok(await write(owner, 'telemetry_events', event)), ['1']);
-  for (let i = 0; i < 30 && !events; i++) await new Promise(r => setTimeout(r, 250));
+  for (let i = 0; i < 30 && (!events || !viewerEvents); i++) await new Promise(r => setTimeout(r, 250));
   assert.equal(events, 1);
+  assert.equal(viewerEvents, 1);
   assert.equal(foreign + anonymous, 0);
   marker('authorized live Realtime, no cross-driver or anonymous data, duplicate-safe replay');
 
@@ -77,6 +92,9 @@ try {
   assert.equal(ok(await owner.from('session_summaries').select('session_id').eq('session_id', drive)).length, 1);
   assert.equal(ok(await other.from('drive_sessions').select('id').eq('id', drive)).length, 0);
   deny(await anon.from('drive_sessions').select('id'));
+  assert.equal(ok(await viewer.from('session_summaries').select('session_id').eq('session_id', drive)).length, 1);
+  assert.equal(ok(await viewer.from('telemetry_events').select('id').eq('id', readingId)).length, 1);
+  deny(await write(viewer, 'drive_sessions', saved, '2'));
   deny(await owner.from('drive_sessions').delete().eq('id', drive));
   marker('saved drive visible in owned dashboard summary; REST deletion disabled');
 
@@ -114,6 +132,8 @@ try {
   ok(await write(owner, 'session_archives', metadata));
   const downloaded = ok(await owner.storage.from('session-archives').download(path));
   assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), Buffer.from(bytes));
+  const viewerDownload = ok(await viewer.storage.from('session-archives').download(path));
+  assert.deepEqual(Buffer.from(await viewerDownload.arrayBuffer()), Buffer.from(bytes));
   deny(await anon.storage.from('session-archives').download(path));
   deny(await other.storage.from('session-archives').download(path));
   deny(await other.storage.from('session-archives').upload(drive+'-'+'c'.repeat(64)+'.ppga', bytes));
@@ -121,5 +141,5 @@ try {
   ok(await owner.storage.from('session-archives').download(path));
   marker('independent archive retry, round-trip hash, Storage scope and deletion block');
 } finally {
-  await Promise.all([owner.removeAllChannels(), other.removeAllChannels(), anon.removeAllChannels()]);
+  await Promise.all([owner.removeAllChannels(), other.removeAllChannels(), anon.removeAllChannels(), viewer.removeAllChannels()]);
 }

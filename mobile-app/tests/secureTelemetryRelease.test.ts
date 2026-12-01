@@ -21,6 +21,69 @@ const drive = '20000000-0000-4000-8000-000000000002';
 const account = '30000000-0000-4000-8000-000000000003';
 const otherAccount = '30000000-0000-4000-8000-000000000004';
 
+test('telemetry enrollment exchanges a one-time code and restores only its own Keychain session', async () => {
+  const values = new Map<string, string>();
+  const env = process.env;
+  process.env = { ...env, EXPO_PUBLIC_SUPABASE_URL: 'https://fixture.supabase.co', EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_fixture' };
+  let exchanges = 0;
+  let telemetryAccount = false;
+  let active = 'active';
+  const setup = () => load('lib/db/telemetryAuth.ts', {
+    'react-native-url-polyfill/auto': {},
+    'react-native': { AppState: { get currentState() { return active; }, addEventListener() {} } },
+    'expo-secure-store': {
+      WHEN_UNLOCKED_THIS_DEVICE_ONLY: 'device-only',
+      getItemAsync: async (key: string) => values.get(key) ?? null,
+      setItemAsync: async (key: string, value: string, options: unknown) => {
+        assert.deepEqual(options, { keychainAccessible: 'device-only' });
+        values.set(key, value);
+      },
+      deleteItemAsync: async (key: string) => { values.delete(key); },
+    },
+    '@supabase/supabase-js': { createClient: (_url: string, _key: string, { auth }: any) => {
+      assert.equal(auth.storageKey, 'drivesense-telemetry-auth-v1');
+      assert.equal(auth.persistSession, true);
+      let notify: (event: string, session: any) => void = never;
+      return { auth: {
+        onAuthStateChange(listener: typeof notify) {
+          notify = listener;
+          void auth.storage.getItem(auth.storageKey).then((item: string | null) => notify('INITIAL_SESSION', item ? JSON.parse(item) : null));
+        },
+        startAutoRefresh() {},
+        async verifyOtp(input: unknown) {
+          assert.deepEqual(input, { email: 'telemetry@example.net', token: '123456', type: 'email' });
+          exchanges++;
+          const session = { access_token: 'fixture', expires_at: Date.now() / 1000 + 3600,
+            user: { id: account, role: 'authenticated', app_metadata: { telemetry_enrolled: telemetryAccount } } };
+          await auth.storage.setItem(auth.storageKey, JSON.stringify(session));
+          notify('SIGNED_IN', session);
+          return { data: { session } };
+        },
+        async signOut() {
+          await auth.storage.removeItem(auth.storageKey);
+          notify('SIGNED_OUT', null);
+        },
+      } };
+    } },
+  }).telemetryAuth;
+  try {
+    const first = setup();
+    await Promise.resolve();
+    assert.equal(await first.enroll('telemetry@example.net', 'invalid'), false);
+    assert.equal(exchanges, 0);
+    assert.equal(await first.enroll('telemetry@example.net', '123456'), false);
+    assert.equal(values.size, 0);
+    telemetryAccount = true;
+    assert.equal(await first.enroll('telemetry@example.net', '123456'), true);
+    const relaunched = setup();
+    await Promise.resolve();
+    assert.equal(relaunched.cachedCredential()?.userId, account);
+    assert.equal(exchanges, 2);
+    active = 'background';
+    assert.equal(relaunched.cachedCredential(), null);
+  } finally { process.env = env; }
+});
+
 test('explicit owner verification gates Release data, expires fail-closed, and leaves legacy transport blocked', async () => {
   const env = process.env;
   process.env = { ...env, EXPO_PUBLIC_SUPABASE_URL: 'https://fixture.supabase.co', EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_fixture' };
@@ -58,7 +121,7 @@ test('explicit owner verification gates Release data, expires fail-closed, and l
         assert.equal(typeof options.accessToken, 'function');
         return client;
       } }, '@noble/hashes/sha2.js': {},
-      '../assistant/phoneCloudAuth': { sensiCloudAuth: { cachedCredential: () => credential } }, './cloudWrites': { serializeCloudWrite: (fn: () => unknown) => fn() }, './database': { getDatabase: async () => db }, '../buildProfile': setting,
+      './telemetryAuth': { telemetryAuth: { cachedCredential: () => credential } }, './cloudWrites': { serializeCloudWrite: (fn: () => unknown) => fn() }, './database': { getDatabase: async () => db }, '../buildProfile': setting,
     });
   let secure: any;
   try { secure = createSecure(); } finally { process.env = env; }
@@ -181,7 +244,7 @@ test('staged PostgreSQL allows owner streaming, withholds other drivers and pres
     `);
     await pg.exec(source('supabase/release-review/secure-telemetry-v1.sql'));
     await pg.exec(`insert into secure_telemetry_private.owners values ('${driver}','${account}'),('${other}','${otherAccount}')`);
-    const signIn = (id: string) => pg.exec(`reset role; set role authenticated; set request.jwt.claim.sub='${id}';`);
+    const signIn = (id: string) => pg.exec(`reset role; set role authenticated; set request.jwt.claim.sub='${id}'; set request.jwt.claims='{"app_metadata":{"telemetry_enrolled":true}}';`);
     const push = (table: string, row: object, revision: string | null = null, owner = driver) =>
       pg.query<{ result: string[] }>('select public.write_secure_telemetry_v1($1::uuid,$2,$3::jsonb) as result', [owner, table, JSON.stringify([{ row, revision }])]);
     await pg.exec('set role anon');
@@ -209,6 +272,9 @@ test('staged PostgreSQL allows owner streaming, withholds other drivers and pres
     await pg.query("delete from storage.objects where bucket_id='session-archives'");
     assert.equal((await pg.query('select * from storage.objects')).rows.length, 1);
     await assert.rejects(pg.query('delete from drive_sessions'));
+    await pg.exec(`set request.jwt.claims='{}'`);
+    assert.equal((await pg.query('select * from telemetry_events')).rows.length, 0);
+    await assert.rejects(push('telemetry_events', reading), /Telemetry authorization/);
     await signIn(otherAccount);
     assert.equal((await pg.query('select * from active_sessions')).rows.length, 0);
     assert.equal((await pg.query('select * from storage.objects')).rows.length, 0);
@@ -226,7 +292,7 @@ test('staged PostgreSQL allows owner streaming, withholds other drivers and pres
     await assert.rejects(pg.query("insert into storage.objects values ('session-archives',$1)", [drive + '-' + 'b'.repeat(64) + '.ppga']));
     await pg.exec(`set request.jwt.claims='{"is_anonymous":true}'`);
     assert.equal((await pg.query('select * from telemetry_events')).rows.length, 0);
-    await pg.exec(`set request.jwt.claims='{}'`);
+    await pg.exec(`set request.jwt.claims='{"app_metadata":{"telemetry_enrolled":true}}'`);
     assert.equal((await pg.query<{display_name:string}>('select display_name from driver_profiles where id=$1', [other])).rows[0].display_name, 'Existing');
   } finally { await pg.close(); }
 });

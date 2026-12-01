@@ -11,7 +11,7 @@ import { displayBmi, maskedContactPhone } from '../lib/ui/profileSummary';
 import { RealContactDemoConfirmation } from './RealContactDemoConfirmation';
 import { contactPhone } from '../lib/analysis/safetyController';
 import { ScreenHeader, ScreenHeading } from './ScreenHeader';
-import { LocalizedAlert as Alert, LocalizedPressable as Pressable, LocalizedText as Text } from '../lib/i18n/native';
+import { LocalizedAlert as Alert, LocalizedPressable as Pressable, LocalizedText as Text, LocalizedTextInput as TextInput } from '../lib/i18n/native';
 import { simulationCompletion } from '../lib/assistant/safetyConversation';
 import { settingsSwitchColors } from '../lib/ui/settingsSwitch';
 import { REHEARSAL_SAFETY_REVISION } from '../lib/voice/phoneHandoff';
@@ -109,6 +109,9 @@ export function SettingsView(props: {
   const [direct, setDirect] = useState(false);
   const [syncMsg, setSyncMsg] = useState('');
   const [syncing, setSyncing] = useState(false);
+  const [telemetryEnrolled, setTelemetryEnrolled] = useState(false);
+  const [telemetryEmail, setTelemetryEmail] = useState('');
+  const [telemetryCode, setTelemetryCode] = useState('');
   const [cloudMode, setCloudMode] = useState<TelemetryMode>(SECURE_TELEMETRY_RELEASE ? 'held' : STANDALONE_DEMO ? 'standalone' : 'available');
   useEffect(() => {
     if ((STANDALONE_DEMO && !SECURE_TELEMETRY_RELEASE) || (page !== 'data' && page !== 'cloud_sync')) return;
@@ -122,8 +125,11 @@ export function SettingsView(props: {
       });
     };
     if (SECURE_TELEMETRY_RELEASE) {
-      void import('../lib/assistant/phoneCloudAuth').then(({ sensiCloudAuth }) => {
-        if (current) unsubscribe = sensiCloudAuth.subscribe(refresh);
+      void import('../lib/db/telemetryAuth').then(({ telemetryAuth }) => {
+        if (current) unsubscribe = telemetryAuth.subscribe(() => {
+          setTelemetryEnrolled(!!telemetryAuth.cachedCredential());
+          refresh();
+        });
       });
     } else refresh();
     return () => { current = false; unsubscribe?.(); };
@@ -193,6 +199,25 @@ export function SettingsView(props: {
       setStartingScenario(false);
     }
   }
+  async function enrollTelemetry() {
+    const code = telemetryCode.trim();
+    setTelemetryCode('');
+    setSyncing(true);
+    setSyncMsg('');
+    try {
+      const { telemetryAuth } = await import('../lib/db/telemetryAuth');
+      if (await telemetryAuth.enroll(telemetryEmail.trim(), code)) {
+        setTelemetryEmail('');
+      } else {
+        setSyncMsg('Could not enroll this phone for telemetry.');
+      }
+    } catch {
+      setSyncMsg('Could not enroll this phone for telemetry.');
+    } finally {
+      setSyncing(false);
+    }
+  }
+
   async function authorizeTelemetry() {
     const profileId = d.driver?.id;
     if (!profileId) return;
@@ -446,10 +471,23 @@ export function SettingsView(props: {
         <Text style={st.note}>{cloudNotice}</Text>
         {SECURE_TELEMETRY_RELEASE ? <>
           <Text style={st.note} localize={false}>{d.driver?.display_name}</Text>
-          <Text style={st.note}>Verify this driver’s local history before enabling dashboard uploads. Cloud deletions stay paused.</Text>
-          <Text style={st.note}>Use your Ask Sensi sign-in to verify ownership. Dashboard uploads require separate approval.</Text>
-          <Btn title="Verify ownership and enable uploads" disabled={syncing || !d.driver?.id || d.hasActiveSession}
-            onPress={() => void authorizeTelemetry()} />
+          {d.driver?.id ? <>
+            <Text style={st.note}>Driver ID</Text>
+            <Text style={st.note} selectable localize={false}>{d.driver.id}</Text>
+          </> : null}
+          <Text style={st.note}>Enabling uploads shares this driver's live readings, saved drives, and stored waveforms with authorized dashboard viewers.</Text>
+          {telemetryEnrolled ? <Btn title="Verify ownership and enable uploads" disabled={syncing || !d.driver?.id || d.hasActiveSession}
+            onPress={() => void authorizeTelemetry()} /> : <>
+            <Text style={st.note}>Enter the dedicated telemetry account and one-time code from your administrator.</Text>
+            <TextInput style={{ color: tokens.text, padding: 12 }} placeholder="Telemetry email"
+              placeholderTextColor={tokens.textMuted} autoCapitalize="none" autoCorrect={false}
+              keyboardType="email-address" value={telemetryEmail} onChangeText={setTelemetryEmail} editable={!syncing} />
+            <TextInput style={{ color: tokens.text, padding: 12 }} placeholder="Enrollment code"
+              placeholderTextColor={tokens.textMuted} keyboardType="number-pad" secureTextEntry
+              maxLength={6} value={telemetryCode} onChangeText={setTelemetryCode} editable={!syncing} />
+            <Btn title="Enroll this phone" disabled={syncing || !telemetryEmail.trim() || telemetryCode.length !== 6 || d.hasActiveSession}
+              onPress={() => void enrollTelemetry()} />
+          </>}
           {syncMsg ? <Text style={st.note}>{syncMsg}</Text> : null}
         </> : cloudMode === 'held' ? <Btn title="Resume cloud synchronization" onPress={() => Alert.alert(
           'Resume cloud synchronization?', 'Waiting uploads and removals may be sent to the cloud after you resume.',

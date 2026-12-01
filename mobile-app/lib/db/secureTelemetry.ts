@@ -1,12 +1,12 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { createClient } from '@supabase/supabase-js';
-import { sensiCloudAuth } from '../assistant/phoneCloudAuth';
+import { telemetryAuth } from './telemetryAuth';
 import { serializeCloudWrite } from './cloudWrites';
 import { TELEMETRY_HOLD_KEY } from '../buildProfile';
 import { getDatabase } from './database';
 
-const APPROVAL = 'secure_telemetry_same_project_v1_approval';
-// Match the Ask Sensi endpoint and public key. Telemetry owns no Auth session.
+const APPROVAL = 'secure_telemetry_enrolled_v1_approval';
+// Use the shared project with an independently provisioned telemetry session.
 const url = process.env.EXPO_PUBLIC_SUPABASE_URL;
 const key = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
 const configured = !!(url && /^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(url) && key?.startsWith('sb_publishable_'));
@@ -20,13 +20,13 @@ const boundedFetch: typeof fetch = async (input, init) => {
   try { return await fetch(input, { ...init, signal: controller.signal }); }
   finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); }
 };
-type Credential = NonNullable<ReturnType<typeof sensiCloudAuth.cachedCredential>>;
+type Credential = NonNullable<ReturnType<typeof telemetryAuth.cachedCredential>>;
 let generation = 0;
 let blocked = false;
 let verification: { token: string; driver: string; until: number; pending: Promise<boolean> } | undefined;
 
 function sameCredential(credential: Credential) {
-  const current = sensiCloudAuth.cachedCredential();
+  const current = telemetryAuth.cachedCredential();
   return current?.userId === credential.userId && current.token === credential.token &&
     current.revision === credential.revision;
 }
@@ -49,7 +49,7 @@ async function verifyOwner(token: string, driver: string): Promise<boolean> {
 }
 
 export async function secureApproval(profileId?: string) {
-  const credential = sensiCloudAuth.cachedCredential();
+  const credential = telemetryAuth.cachedCredential();
   if (!configured || blocked || !credential) return null;
   const epoch = generation;
   const current = { credential, epoch };
@@ -76,7 +76,7 @@ async function setHold(approval?: string) {
 
 export async function approveSecureTelemetry(profileId: string) {
   if (!configured) return false;
-  const credential = sensiCloudAuth.cachedCredential();
+  const credential = telemetryAuth.cachedCredential();
   blocked = true;
   const request = ++generation;
   verification = undefined;
